@@ -5,8 +5,9 @@
     透视：方框 + Highlight 高亮 + 血条 + 名字/距离/连线；可切换是否显示友方。
     自瞄：枪械仅在开镜/瞄准(ADS)时触发；近战未开镜按近战 FOV + 索敌距离锁定并使用独立平滑度；
           近战开镜(ADS)改用枪械自瞄逻辑（枪械 FOV 与平滑度）；支持头部/身体、忽略友方、墙后识别、
-          切换目标、按子弹速度与重力预测移动目标位置；近战与枪械均优先选择离自己最近的目标；
-          可开关“自动锁定最近敌人”（关闭后不自动选敌/切换，只保持当前目标或用“切换下一个目标”手动选）。
+          切换目标、按子弹速度与重力预测移动目标位置；选敌模式可切换：
+          “自动锁定最近敌人”开启 = 按离自己最近选敌并自动切换；
+          关闭 = 按离屏幕准心最近选敌，锁定后不因其他目标更近而自动切换，目标进掩体/失效后才重选。
           镜头会保持角色在视野内并让角色朝向瞄准方向。
     配置自动保存到 legiones_esp_aimbot_config.json，下次启动脚本自动沿用。
 ]]
@@ -59,7 +60,7 @@ local DEFAULT_CONFIG = {
     SHOW_HP = true,
     SHOW_LINE = true,
     AIM_IGNORE_ALLY = true,
-    AUTO_LOCK_NEAREST = true, -- 自动选择并切换最近敌人；关闭后仅保持当前目标，可用“切换下一个目标”手动选择
+    AUTO_LOCK_NEAREST = true, -- true=按离自己最近选敌并自动切换；false=锁定离准心最近目标，不因其他目标更近而自动切换
     AIM_PART = "Head",     -- Head / Body
     FOV = 220,             -- 枪械及近战开镜的屏幕像素半径
     AIM_SMOOTH = 0.45,     -- 枪械/近战开镜平滑度：0.05 最快 ~ 1 最平滑（越大越慢）
@@ -671,6 +672,7 @@ local activeTargetSince = 0
 local activeTargetLastSeen = 0
 local manualTarget = nil
 local nextTargetRequested = false
+local lastAutoLockNearest = nil
 local TARGET_SWITCH_MIN_LEAD = 4       -- 新目标至少近 4 studs 才自动切换
 local TARGET_SWITCH_REL_LEAD = 0.10    -- 且至少近 10%
 local TARGET_SWITCH_HOLD = 0.45        -- 锁定后至少保持 0.45 秒
@@ -806,7 +808,14 @@ local function buildAimCandidates(camera, center, localEntity, localTeam, meleeM
         end
     end
 
+    local sortByCrosshair = Config.AUTO_LOCK_NEAREST ~= true
     table.sort(candidates, function(a, b)
+        if sortByCrosshair then
+            if a.dist == b.dist then
+                return a.selfDistance < b.selfDistance
+            end
+            return a.dist < b.dist
+        end
         if a.selfDistance == b.selfDistance then
             return a.dist < b.dist
         end
@@ -878,6 +887,18 @@ local function render(dt)
     end
     local meleeMode = getMeleeFreeAim(aimReady, weaponInfo)
 
+    local autoLockNearest = Config.AUTO_LOCK_NEAREST == true
+    if lastAutoLockNearest ~= nil and lastAutoLockNearest ~= autoLockNearest then
+        activeTarget = nil
+        activeTargetEntry = nil
+        activeTargetSince = 0
+        activeTargetLastSeen = 0
+        manualTarget = nil
+        nextTargetRequested = false
+        aimLook = nil
+    end
+    lastAutoLockNearest = autoLockNearest
+
     fovCircle.Visible = aimReady
     if fovCircle.Visible then
         fovCircle.Position = center
@@ -907,7 +928,6 @@ local function render(dt)
 
         if n > 0 or activeTarget then
             local nearest = candidates[1]
-            local autoLockNearest = Config.AUTO_LOCK_NEAREST == true
             local activeEntry = nil
             local activeIndex = nil
             if activeTarget then
@@ -921,7 +941,9 @@ local function render(dt)
                     end
                 end
                 if not activeEntry then
-                    if activeTargetEntry and now - activeTargetLastSeen <= TARGET_LOST_GRACE then
+                    -- 仅“自动锁定最近敌人”模式使用短暂丢锁宽限；
+                    -- 准心锁定模式下目标进入掩体/消失就立刻重选准心最近目标。
+                    if autoLockNearest and activeTargetEntry and now - activeTargetLastSeen <= TARGET_LOST_GRACE then
                         activeEntry = makeFallbackTargetEntry(
                             camera, localEntity, localTeam, activeTarget, meleeMode, activeTargetEntry
                         )
@@ -960,7 +982,9 @@ local function render(dt)
                         manualTarget = nil
                     end
                 end
-            elseif autoLockNearest and nearest then
+            elseif nearest then
+                -- 没有活动目标时两种模式都会重新选敌：
+                -- 开启模式候选按离自己最近排序；关闭模式候选按离准心最近排序。
                 targetEntry = nearest
                 targetIndex = 1
                 activeTarget = nearest.entity
@@ -1281,7 +1305,7 @@ safeBuild("自瞄", function()
     })
     section:Toggle({
         Title = "自动锁定最近敌人",
-        Desc = "开启：自动选中并切换到更近目标（带保持滞回）；关闭：不自动选敌或切换，只保持当前目标，可用“切换下一个目标”手动选",
+        Desc = "开启：按离自己最近自动选敌，并在明显更近时切换；关闭：按屏幕准心最近选敌并保持锁定，不因其他目标更近而自动切换，目标进掩体/失效后才重选（墙后识别开启时仍可锁墙后）",
         Icon = "target",
         Value = Config.AUTO_LOCK_NEAREST,
         Callback = function(v)
@@ -1448,8 +1472,8 @@ safeBuild("关于", function()
         Desc = "透视：方框、Highlight 高亮、血条、名称/距离、连线；方框/高亮/名称距离/友方可分别开关。"
             .. "自瞄：枪械需开镜；近战未开镜按近战 FOV 与索敌距离锁定并使用独立平滑度；近战开镜改用枪械自瞄逻辑（枪械 FOV/平滑度）；"
             .. "平滑度数值越大越平滑、镜头越慢；锁定强度可调（1 完全锁定，越低越容易被手动转视角带偏，停手后自动拉回，0 不自动修正）；"
-            .. "离自己最近的目标优先（可开关自动锁定最近敌人）、头部或身体、忽略友方、墙后识别、按子弹速度与重力预测瞄准、切换下一个目标；"
-            .. "目标锁定带保持时间与丢锁宽限，避免多目标时来回切换或单目标瞬时丢失导致镜头弹跳；"
+            .. "选敌可切换：“自动锁定最近敌人”开启时按离自己最近选敌并滞回切换；关闭时按屏幕准心最近选敌并保持，不因其他目标更近而自动切换，目标进掩体或失效后才重新按准心选敌（墙后识别开启时仍可锁墙后）；"
+            .. "另支持头部或身体、忽略友方、墙后识别、按子弹速度与重力预测瞄准、切换下一个目标；开启自动锁定最近敌人时目标锁定带保持时间与丢锁宽限，避免多目标时来回切换或单目标瞬时丢失导致镜头弹跳；"
             .. "镜头会带动角色朝向目标并保持角色在视野内。设置自动保存到 " .. CONFIG_FILE .. "，下次启动自动沿用。"
             .. "按 RightShift 打开或关闭本窗口。",
     })
