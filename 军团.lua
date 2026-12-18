@@ -9,6 +9,7 @@
           “自动锁定最近敌人”开启 = 按离自己最近选敌并自动切换；
           关闭 = 按离屏幕准心最近选敌，锁定后不因其他目标更近而自动切换，目标进掩体/失效后才重选。
           镜头会保持角色在视野内并让角色朝向瞄准方向。
+    额外功能：静默瞄准（重定向 Shot 方向，相机不跟随）、无限子弹、高跳、无冷却闪避。
     配置自动保存到 legiones_esp_aimbot_config.json，下次启动脚本自动沿用。
 ]]
 
@@ -39,6 +40,18 @@ local MatchState = safeRequire(ReplicatedStorage:FindFirstChild("Client")
 local WeaponCatalog = safeRequire(ReplicatedStorage:FindFirstChild("Shared")
     and ReplicatedStorage.Shared:FindFirstChild("Data")
     and ReplicatedStorage.Shared.Data:FindFirstChild("WeaponCatalog"))
+local NetworkClient = safeRequire(ReplicatedStorage:FindFirstChild("Shared")
+    and ReplicatedStorage.Shared:FindFirstChild("Network")
+    and ReplicatedStorage.Shared.Network:FindFirstChild("Client"))
+local WeaponController = safeRequire(ReplicatedStorage:FindFirstChild("Client")
+    and ReplicatedStorage.Client:FindFirstChild("Controllers")
+    and ReplicatedStorage.Client.Controllers:FindFirstChild("WeaponController"))
+local MovementController = safeRequire(ReplicatedStorage:FindFirstChild("Client")
+    and ReplicatedStorage.Client:FindFirstChild("Controllers")
+    and ReplicatedStorage.Client.Controllers:FindFirstChild("MovementController"))
+local CharacterMovementConstants = safeRequire(ReplicatedStorage:FindFirstChild("Shared")
+    and ReplicatedStorage.Shared:FindFirstChild("Constants")
+    and ReplicatedStorage.Shared.Constants:FindFirstChild("CharacterMovementConstants"))
 
 if not EntityController or not Drawing then
     warn("[LegionesHelper] 缺少 EntityController 或 Drawing 支持，脚本未启动")
@@ -71,6 +84,11 @@ local DEFAULT_CONFIG = {
     MELEE_RANGE = 300,     -- 近战未开镜索敌最大距离（studs）
     PREDICT_AIM = true,    -- 预测瞄准：枪械/近战开镜时按子弹速度/重力计算提前量
     LOCK_STRENGTH = 0.5,   -- 锁定强度：1 完全锁定；越低越容易被手动转视角带偏，停手后自动拉回；0 不自动修正
+    SILENT_AIM = false,    -- 静默瞄准：重定向 Shot 包的 Direction/AimPoint，不改相机
+    INFINITE_AMMO = false, -- 无限子弹：本地绕过武器弹药检查
+    HIGH_JUMP = false,     -- 高跳
+    JUMP_POWER_MULT = 2.0, -- 高跳力度倍数
+    NO_DASH_COOLDOWN = false, -- 无冷却闪避
 }
 
 local Config = {}
@@ -93,6 +111,7 @@ local function loadSavedConfig()
         "ESP", "AIM", "SHOW_ALLIES", "SHOW_HP", "SHOW_LINE",
         "SHOW_BOX", "SHOW_HIGHLIGHT", "SHOW_NAME_DISTANCE",
         "AIM_IGNORE_ALLY", "AUTO_LOCK_NEAREST", "WALL_RECOGNITION", "AIM_ADS_ONLY", "PREDICT_AIM",
+        "SILENT_AIM", "INFINITE_AMMO", "HIGH_JUMP", "NO_DASH_COOLDOWN",
     }
     for _, key in ipairs(boolKeys) do
         if type(data[key]) == "boolean" then
@@ -115,6 +134,7 @@ local function loadSavedConfig()
     applyNumber("MELEE_FOV", 40, 1600, true)
     applyNumber("MELEE_RANGE", 1, 500, true)
     applyNumber("LOCK_STRENGTH", 0, 1, false)
+    applyNumber("JUMP_POWER_MULT", 1, 8, false)
     return true
 end
 
@@ -151,6 +171,9 @@ local function configSignature()
         tostring(Config.MELEE_SMOOTH), tostring(Config.MELEE_FOV),
         tostring(Config.MELEE_RANGE), tostring(Config.PREDICT_AIM),
         tostring(Config.LOCK_STRENGTH),
+        tostring(Config.SILENT_AIM), tostring(Config.INFINITE_AMMO),
+        tostring(Config.HIGH_JUMP), tostring(Config.JUMP_POWER_MULT),
+        tostring(Config.NO_DASH_COOLDOWN),
     }, "|")
 end
 
@@ -855,6 +878,277 @@ local function makeFallbackTargetEntry(camera, localEntity, localTeam, entity, m
     }
 end
 
+--------------------------------------------------------------------------------
+-- 额外功能：静默瞄准 / 无限子弹 / 高跳 / 无冷却闪避
+--------------------------------------------------------------------------------
+local BASE_PLAYER_JUMP_POWER = 45
+local BASE_GROUND_JUMP_POWER = 40
+local featureRuntime = {
+    silentAimHook = false,
+    silentAimHookMode = nil,
+    infiniteAmmoHook = false,
+    infiniteAmmoHookMode = nil,
+    dashCooldownHook = false,
+    silentRedirects = 0,
+    lastShot = nil,
+}
+local originalWeaponCommandFire = nil
+local originalAmmoGetter = nil
+local originalAmmoGetterClone = nil
+local originalGetDashCooldown = nil
+local dashCooldownTable = nil
+local featureErrorWarned = false
+
+local function isShotAction(action)
+    return action == 1 or action == "Shot" or action == "1"
+end
+
+local function getSilentAimTarget()
+    local camera = workspace.CurrentCamera
+    if not camera then return nil end
+    local localEntity = getLocalEntity()
+    if not localEntity or not isAlive(localEntity) then return nil end
+    local localTeam = teamOf(LocalPlayer.UserId)
+    local entry = nil
+    if activeTarget and isTargetable(activeTarget) then
+        local part = aimPartOf(activeTarget)
+        if part and part.Parent then
+            entry = { entity = activeTarget, part = part, position = part.Position }
+        end
+    end
+    if not entry then
+        local center = Vector2.new(camera.ViewportSize.X * 0.5, camera.ViewportSize.Y * 0.5)
+        local candidates = buildAimCandidates(camera, center, localEntity, localTeam, false)
+        entry = candidates[1]
+    end
+    if not entry then return nil end
+    if Config.AIM_IGNORE_ALLY and localTeam ~= nil then
+        local entityTeam = teamOf(userIdOf(entry.entity))
+        if entityTeam ~= nil and entityTeam == localTeam then return nil end
+    end
+    return entry
+end
+
+local function handleOutgoingWeaponCommand(payload)
+    if type(payload) ~= "table" then return end
+    if not isShotAction(payload.Action) then return end
+
+    local last = {
+        at = os.clock(),
+        action = payload.Action,
+        sequence = payload.Sequence,
+        requestSequence = payload.RequestSequence,
+        shotOrdinal = payload.ShotOrdinal,
+        redirected = false,
+    }
+    featureRuntime.lastShot = last
+    if not Config.SILENT_AIM then return end
+
+    local ok, err = pcall(function()
+        local camera = workspace.CurrentCamera
+        if not camera then return end
+        local localEntity = getLocalEntity()
+        local target = getSilentAimTarget()
+        if not target then return end
+        local info = localEntity and getWeaponInfo(localEntity)
+        local speed = info and info.projectileSpeed or nil
+        local gravity = info and info.projectileGravity or 0
+        local origin = (typeof(payload.Origin) == "Vector3" and payload.Origin) or camera.CFrame.Position
+        local aimPosition = predictAimPosition(camera, target.entity, target.part, speed, gravity)
+            or target.part.Position
+        local delta = aimPosition - origin
+        if delta.Magnitude < 0.001 then return end
+        payload.Direction = delta.Unit
+        payload.AimPoint = aimPosition
+        last.redirected = true
+        last.targetUserId = userIdOf(target.entity)
+        last.targetName = nameOf(target.entity, userIdOf(target.entity))
+        featureRuntime.silentRedirects = featureRuntime.silentRedirects + 1
+    end)
+    if not ok and not featureErrorWarned then
+        featureErrorWarned = true
+        warn("[LegionesHelper] silent aim hook error: " .. tostring(err))
+    end
+end
+
+local function installFeatureRuntime()
+    if NetworkClient and type(NetworkClient.WeaponCommand) == "table" then
+        local event = NetworkClient.WeaponCommand
+        local original = event.Fire
+        if type(original) == "function" then
+            originalWeaponCommandFire = original
+            local function hookedFire(payload, ...)
+                local ok, err = pcall(handleOutgoingWeaponCommand, payload)
+                if not ok and not featureErrorWarned then
+                    featureErrorWarned = true
+                    warn("[LegionesHelper] silent aim wrapper error: " .. tostring(err))
+                end
+                return original(payload, ...)
+            end
+            local ok = pcall(function()
+                event.Fire = hookedFire
+            end)
+            featureRuntime.silentAimHook = ok and event.Fire == hookedFire
+            if featureRuntime.silentAimHook then
+                featureRuntime.silentAimHookMode = "table"
+            end
+        end
+    end
+
+    if WeaponController and type(WeaponController.Trigger) == "function" then
+        local ok, up = pcall(getupvalues, WeaponController.Trigger)
+        if ok and type(up) == "table" and type(up[6]) == "function" then
+            local testOk, value = pcall(up[6])
+            if testOk and type(value) == "number" then
+                originalAmmoGetter = up[6]
+                local hooked = false
+                -- v_u_180 被 WeaponController 内多个闭包各自引用；只替换 Trigger 的
+                -- upvalue 只能绕过 Trigger 自身的弹药检查，射击/自动装填路径仍会用
+                -- 原始弹药值。优先对函数本身做 hookfunction，让所有引用同时生效。
+                if type(hookfunction) == "function" and type(clonefunction) == "function" then
+                    local cloneOk, clone = pcall(clonefunction, originalAmmoGetter)
+                    if cloneOk and type(clone) == "function" then
+                        originalAmmoGetterClone = clone
+                        local function ammoGetter(...)
+                            local current = clone(...)
+                            if Config.INFINITE_AMMO then
+                                return math.max(tonumber(current) or 0, 9999)
+                            end
+                            return current
+                        end
+                        local hookOk = pcall(hookfunction, originalAmmoGetter, ammoGetter)
+                        if hookOk then
+                            featureRuntime.infiniteAmmoHook = true
+                            featureRuntime.infiniteAmmoHookMode = "global"
+                            hooked = true
+                        end
+                    end
+                end
+                if not hooked then
+                    local function ammoGetter()
+                        local current = originalAmmoGetter()
+                        if Config.INFINITE_AMMO then
+                            return math.max(tonumber(current) or 0, 9999)
+                        end
+                        return current
+                    end
+                    local setOk = pcall(setupvalue, WeaponController.Trigger, 6, ammoGetter)
+                    if setOk then
+                        featureRuntime.infiniteAmmoHook = true
+                        featureRuntime.infiniteAmmoHookMode = "upvalue"
+                    end
+                end
+            end
+        end
+    end
+
+    if MovementController then
+        local ok, up = pcall(getupvalues, MovementController.Begin)
+        if ok and type(up) == "table" then
+            for _, value in ipairs(up) do
+                if type(value) == "table"
+                    and type(rawget(value, "Dash")) == "number"
+                    and type(rawget(value, "Slide")) == "number" then
+                    dashCooldownTable = value
+                    break
+                end
+            end
+        end
+        if type(MovementController.GetDashCooldown) == "function" then
+            originalGetDashCooldown = MovementController.GetDashCooldown
+            local function getDashCooldown(entity)
+                local kind, readyAt, duration = originalGetDashCooldown(entity)
+                if Config.NO_DASH_COOLDOWN then
+                    readyAt = 0
+                end
+                return kind, readyAt, duration
+            end
+            local ok2 = pcall(function()
+                MovementController.GetDashCooldown = getDashCooldown
+            end)
+            featureRuntime.dashCooldownHook = ok2 and MovementController.GetDashCooldown == getDashCooldown
+        end
+    end
+end
+
+local function updateFeatureRuntime()
+    if CharacterMovementConstants then
+        local multiplier = 1
+        if Config.HIGH_JUMP then
+            multiplier = math.clamp(tonumber(Config.JUMP_POWER_MULT) or 2, 1, 8)
+        end
+        local playerPower = BASE_PLAYER_JUMP_POWER * multiplier
+        local groundPower = BASE_GROUND_JUMP_POWER * multiplier
+        if CharacterMovementConstants.PlayerJumpPower ~= playerPower then
+            pcall(function()
+                CharacterMovementConstants.PlayerJumpPower = playerPower
+            end)
+        end
+        if CharacterMovementConstants.GroundJumpPower ~= groundPower then
+            pcall(function()
+                CharacterMovementConstants.GroundJumpPower = groundPower
+            end)
+        end
+    end
+
+    if dashCooldownTable and Config.NO_DASH_COOLDOWN then
+        pcall(function()
+            dashCooldownTable.Dash = 0
+        end)
+    end
+end
+
+local function cleanupFeatureRuntime()
+    if featureRuntime.silentAimHook and NetworkClient and NetworkClient.WeaponCommand then
+        pcall(function()
+            NetworkClient.WeaponCommand.Fire = originalWeaponCommandFire
+        end)
+        featureRuntime.silentAimHook = false
+    end
+    if featureRuntime.infiniteAmmoHook then
+        if featureRuntime.infiniteAmmoHookMode == "global" and originalAmmoGetter and originalAmmoGetterClone and type(hookfunction) == "function" then
+            pcall(hookfunction, originalAmmoGetter, originalAmmoGetterClone)
+        elseif WeaponController and originalAmmoGetter then
+            pcall(setupvalue, WeaponController.Trigger, 6, originalAmmoGetter)
+        end
+        featureRuntime.infiniteAmmoHook = false
+        featureRuntime.infiniteAmmoHookMode = nil
+    end
+    if featureRuntime.dashCooldownHook and MovementController and originalGetDashCooldown then
+        pcall(function()
+            MovementController.GetDashCooldown = originalGetDashCooldown
+        end)
+        featureRuntime.dashCooldownHook = false
+    end
+    if CharacterMovementConstants then
+        pcall(function()
+            CharacterMovementConstants.PlayerJumpPower = BASE_PLAYER_JUMP_POWER
+            CharacterMovementConstants.GroundJumpPower = BASE_GROUND_JUMP_POWER
+        end)
+    end
+end
+
+installFeatureRuntime()
+
+local function getFeatureDebug()
+    return {
+        silentAimEnabled = Config.SILENT_AIM == true,
+        silentAimHook = featureRuntime.silentAimHook,
+        infiniteAmmoEnabled = Config.INFINITE_AMMO == true,
+        infiniteAmmoHook = featureRuntime.infiniteAmmoHook,
+        infiniteAmmoHookMode = featureRuntime.infiniteAmmoHookMode,
+        highJumpEnabled = Config.HIGH_JUMP == true,
+        jumpPowerMult = Config.JUMP_POWER_MULT,
+        noDashCooldownEnabled = Config.NO_DASH_COOLDOWN == true,
+        dashCooldownHook = featureRuntime.dashCooldownHook,
+        dashCooldownTable = dashCooldownTable ~= nil,
+        silentRedirects = featureRuntime.silentRedirects,
+        lastShot = featureRuntime.lastShot,
+        currentDashReadyAt = dashCooldownTable and dashCooldownTable.Dash or nil,
+        playerJumpPower = CharacterMovementConstants and CharacterMovementConstants.PlayerJumpPower or nil,
+    }
+end
+
 local function render(dt)
     local signature = configSignature()
     if signature ~= lastConfigSignature then
@@ -877,6 +1171,11 @@ local function render(dt)
 
     local localEntity = getLocalEntity()
     local localAlive = localEntity ~= nil and isAlive(localEntity)
+    local notFeatureOk, featureErr = pcall(updateFeatureRuntime)
+    if not notFeatureOk and not featureErrorWarned then
+        featureErrorWarned = true
+        warn("[LegionesHelper] feature runtime error: " .. tostring(featureErr))
+    end
     local viewport = camera.ViewportSize
     local center = Vector2.new(viewport.X * 0.5, viewport.Y * 0.5)
 
@@ -1464,6 +1763,67 @@ safeBuild("自瞄", function()
     })
 end)
 
+-- 功能页
+local FeatureTab = Window:Tab({ Title = "功能", Icon = "zap" })
+safeBuild("功能", function()
+    local section = FeatureTab:Section({
+        Title = "额外功能",
+        Desc = "静默瞄准 / 无限子弹 / 高跳 / 无冷却闪避",
+        Icon = "zap",
+        Opened = true,
+    })
+    section:Toggle({
+        Title = "静默瞄准",
+        Desc = "只重定向 Shot 包的方向与 AimPoint，锁定当前目标或视野内最近目标；不转动相机",
+        Icon = "target",
+        Value = Config.SILENT_AIM,
+        Callback = function(v)
+            Config.SILENT_AIM = v == true
+        end,
+    })
+    section:Toggle({
+        Title = "无限子弹",
+        Desc = "本地绕过武器弹药检查，持续射击不再因弹药不足中断",
+        Icon = "sliders",
+        Value = Config.INFINITE_AMMO,
+        Callback = function(v)
+            Config.INFINITE_AMMO = v == true
+        end,
+    })
+    section:Toggle({
+        Title = "高跳",
+        Desc = "临时放大角色跳跃力度常量，关闭后恢复原始值",
+        Icon = "wind",
+        Value = Config.HIGH_JUMP,
+        Callback = function(v)
+            Config.HIGH_JUMP = v == true
+        end,
+    })
+    section:Slider({
+        Title = "高跳力度倍数",
+        Desc = "高跳开启时生效；1 为原始，默认 2",
+        IsTooltip = true,
+        Value = { Min = 1, Max = 8, Default = Config.JUMP_POWER_MULT },
+        Step = 0.1,
+        Callback = function(v)
+            Config.JUMP_POWER_MULT = math.clamp(tonumber(v) or 2, 1, 8)
+        end,
+    })
+    section:Toggle({
+        Title = "无冷却闪避",
+        Desc = "让 Dash 冷却始终视为就绪，允许连续闪避",
+        Icon = "refresh-cw",
+        Value = Config.NO_DASH_COOLDOWN,
+        Callback = function(v)
+            Config.NO_DASH_COOLDOWN = v == true
+        end,
+    })
+    section:Paragraph({
+        Title = "说明",
+        Desc = "功能效果可能受服务器校验影响；静默瞄准优先使用当前自瞄目标，没有目标时选择视野内准心最近目标。",
+    })
+end)
+
 -- 关于/卸载页
 local InfoTab = Window:Tab({ Title = "关于", Icon = "info" })
 safeBuild("关于", function()
@@ -1475,6 +1835,7 @@ safeBuild("关于", function()
             .. "选敌可切换：“自动锁定最近敌人”开启时按离自己最近选敌并滞回切换；关闭时按屏幕准心最近选敌并保持，不因其他目标更近而自动切换，目标进掩体或失效后才重新按准心选敌（墙后识别开启时仍可锁墙后）；"
             .. "另支持头部或身体、忽略友方、墙后识别、按子弹速度与重力预测瞄准、切换下一个目标；开启自动锁定最近敌人时目标锁定带保持时间与丢锁宽限，避免多目标时来回切换或单目标瞬时丢失导致镜头弹跳；"
             .. "镜头会带动角色朝向目标并保持角色在视野内。设置自动保存到 " .. CONFIG_FILE .. "，下次启动自动沿用。"
+            .. "额外功能：静默瞄准（只重定向 Shot 方向与 AimPoint，不转相机）、无限子弹（本地弹药检查绕过）、高跳（可调跳跃力度倍数）、无冷却闪避（Dash 冷却视为就绪）。"
             .. "按 RightShift 打开或关闭本窗口。",
     })
     local section = InfoTab:Section({
@@ -1512,6 +1873,7 @@ destroy = function()
     if destroyed then return end
     destroyed = true
     saveConfig()
+    pcall(cleanupFeatureRuntime)
     pcall(function()
         RunService:UnbindFromRenderStep("LegionesHelperRender")
     end)
@@ -1571,10 +1933,12 @@ if getgenv then
                 aimLook = aimLook,
                 autoLockNearest = Config.AUTO_LOCK_NEAREST == true,
             }
+            local featureDebug = getFeatureDebug()
             local camera = workspace.CurrentCamera
             if not camera then
                 local out = { ready = false }
                 for k, v in pairs(lockState) do out[k] = v end
+                out.feature = featureDebug
                 return out
             end
             local localEntity = getLocalEntity()
@@ -1582,6 +1946,7 @@ if getgenv then
             if not ready then
                 local out = { ready = false }
                 for k, v in pairs(lockState) do out[k] = v end
+                out.feature = featureDebug
                 return out
             end
             local meleeMode = getMeleeFreeAim(ready, info)
@@ -1618,10 +1983,16 @@ if getgenv then
                 manualInfluence = manualInfluence,
                 aimLook = aimLook,
                 autoLockNearest = Config.AUTO_LOCK_NEAREST == true,
+                silentAim = Config.SILENT_AIM == true,
+                infiniteAmmo = Config.INFINITE_AMMO == true,
+                highJump = Config.HIGH_JUMP == true,
+                noDashCooldown = Config.NO_DASH_COOLDOWN == true,
+                feature = featureDebug,
             }
         end,
         getActiveTarget = function() return activeTarget end,
         requestNextTarget = function() nextTargetRequested = true end,
+        getFeatureDebug = getFeatureDebug,
     }
 end
 
