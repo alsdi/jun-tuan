@@ -122,6 +122,18 @@ local DEFAULT_CONFIG = {
     ENEMY_RANGE_ASSIST = true, -- 受击盒吸附：准星落在盒内时把子弹改道到身体（盒子本身不拦子弹）
     RANGE_CIRCLE_SHOW = true,       -- 显示敌人受击盒（半透明方形体）
     RANGE_CIRCLE_TRANSPARENCY = 0.55, -- 敌人受击盒透明度（0 不透明 ~ 1 完全透明）
+    HEAD_RANGE_ON = false, -- 头部范围：单独扩大敌人的头部受击面积（独立于敌人范围）
+    HEAD_RANGE = 4,        -- 头部受击盒边长（studs，1.5~12 可调）
+    HEAD_RANGE_ASSIST = true, -- 头部受击盒吸附：准星落在头部盒内时把子弹改道到真实头部
+    HEAD_RANGE_SHOW = true,
+    HEAD_RANGE_TRANSPARENCY = 0.55,
+    IGNORE_ALLY_HITBOX = true, -- 无视队友碰撞箱：本地子弹不再被队友角色挡住
+    WEAPON_SPEED_ON = false,   -- 武器射速加速：缩短本地射速间隔（客户端）
+    WEAPON_FIRE_RATE_MULT = 1.5, -- 射速倍数（1~4），实际间隔 = 原间隔 / 倍数
+    CHARGE_SPEED_ON = false,   -- 蓄力加速：缩短蓄力类武器的蓄力时间
+    CHARGE_SPEED_MULT = 0.5,   -- 蓄力时间倍率（0.1~1），越小越快
+    MELEE_SPEED_ON = false,    -- 近战攻速加速：加快近战攻击动画（前摇/后摇）
+    MELEE_SPEED_MULT = 1.5,    -- 近战动画速度倍数（1~3）
 }
 
 local Config = {}
@@ -148,6 +160,8 @@ local function loadSavedConfig()
         "MELEE_AIM", "MELEE_SELECT_NEAREST",
         "VISIBLE_PART_AIM", "TRACKING", "TRACKING_AUTO_LOCK", "TRACKING_ADS_ONLY",
         "BULLET_PIERCE", "ENEMY_RANGE_ON", "ENEMY_RANGE_ASSIST", "RANGE_CIRCLE_SHOW",
+        "HEAD_RANGE_ON", "HEAD_RANGE_ASSIST", "HEAD_RANGE_SHOW", "IGNORE_ALLY_HITBOX",
+        "WEAPON_SPEED_ON", "CHARGE_SPEED_ON", "MELEE_SPEED_ON",
     }
     for _, key in ipairs(boolKeys) do
         if type(data[key]) == "boolean" then
@@ -184,6 +198,11 @@ local function loadSavedConfig()
     applyNumber("TRACKING_FOV", 40, 1600, true)
     applyNumber("ENEMY_RANGE", 10, 50, true)
     applyNumber("RANGE_CIRCLE_TRANSPARENCY", 0, 1, false)
+    applyNumber("HEAD_RANGE", 1.5, 12, false)
+    applyNumber("HEAD_RANGE_TRANSPARENCY", 0, 1, false)
+    applyNumber("WEAPON_FIRE_RATE_MULT", 1, 4, false)
+    applyNumber("CHARGE_SPEED_MULT", 0.1, 1, false)
+    applyNumber("MELEE_SPEED_MULT", 1, 3, false)
     return true
 end
 
@@ -231,6 +250,13 @@ local function configSignature()
         tostring(Config.BULLET_PIERCE), tostring(Config.ENEMY_RANGE_ON), tostring(Config.ENEMY_RANGE),
         tostring(Config.ENEMY_RANGE_ASSIST),
         tostring(Config.RANGE_CIRCLE_SHOW), tostring(Config.RANGE_CIRCLE_TRANSPARENCY),
+        tostring(Config.HEAD_RANGE_ON), tostring(Config.HEAD_RANGE),
+        tostring(Config.HEAD_RANGE_ASSIST), tostring(Config.HEAD_RANGE_SHOW),
+        tostring(Config.HEAD_RANGE_TRANSPARENCY),
+        tostring(Config.IGNORE_ALLY_HITBOX),
+        tostring(Config.WEAPON_SPEED_ON), tostring(Config.WEAPON_FIRE_RATE_MULT),
+        tostring(Config.CHARGE_SPEED_ON), tostring(Config.CHARGE_SPEED_MULT),
+        tostring(Config.MELEE_SPEED_ON), tostring(Config.MELEE_SPEED_MULT),
     }, "|")
 end
 
@@ -909,6 +935,94 @@ local function updateEnemyRange(localEntity)
     enemyRangeRuntime.count = count
 end
 
+-- 头部受击盒：独立于「敌人范围」，只在敌人的头部位置挂一个透明方块，
+-- 用来单独扩大头部（爆头）的受击范围。与敌人范围一样，方块本身不参与物理射线
+-- （服务端只认角色模型命中），命中靠「头部受击盒吸附」把子弹改道到真实头部。
+local headRangeRuntime = { boxes = {}, count = 0 }
+
+local function destroyHeadRangeBoxes()
+    for _, entry in pairs(headRangeRuntime.boxes) do
+        local box = entry.box
+        if box and box.Parent then pcall(function() box:Destroy() end) end
+    end
+    headRangeRuntime.boxes = {}
+    headRangeRuntime.count = 0
+end
+
+local function updateHeadRange(localEntity)
+    local enabled = Config.HEAD_RANGE_ON == true
+    if not enabled then
+        if headRangeRuntime.count > 0 or next(headRangeRuntime.boxes) ~= nil then
+            destroyHeadRangeBoxes()
+        end
+        return
+    end
+    local size = math.clamp(tonumber(Config.HEAD_RANGE) or 4, 1.5, 12)
+    local alpha = math.clamp(tonumber(Config.HEAD_RANGE_TRANSPARENCY) or 0.55, 0, 1)
+    local show = Config.HEAD_RANGE_SHOW ~= false
+    local localTeam = localEntity and teamOf(LocalPlayer.UserId) or nil
+    local seen = {}
+    local count = 0
+    for _, entity in pairs(getAllEntities()) do
+        if entity ~= localEntity then
+            local character = entity.Character
+            local head = character and findBodyPart(character, "Head")
+            if character and character.Parent and head and head.Parent and isTargetable(entity) then
+                local ally = false
+                if Config.AIM_IGNORE_ALLY and localTeam ~= nil then
+                    local otherTeam = teamOf(userIdOf(entity))
+                    if otherTeam ~= nil and otherTeam == localTeam then ally = true end
+                end
+                if not ally then
+                    seen[character] = true
+                    local entry = headRangeRuntime.boxes[character]
+                    local box = entry and entry.box
+                    if box and box.Parent ~= character then
+                        pcall(function() box:Destroy() end)
+                        box = nil
+                        entry = nil
+                    end
+                    if not box then
+                        box = Instance.new("Part")
+                        box.Anchored = true
+                        box.CanCollide = false
+                        box.CanTouch = false
+                        box.CanQuery = false
+                        box.Massless = true
+                        box.CastShadow = false
+                        box.Material = Enum.Material.SmoothPlastic
+                        box.Color = Color3.fromRGB(255, 150, 60)
+                        box.TopSurface = Enum.SurfaceType.Smooth
+                        box.BottomSurface = Enum.SurfaceType.Smooth
+                        box.Name = "HeadRangeBox"
+                        box.Parent = character
+                        entry = { box = box }
+                        headRangeRuntime.boxes[character] = entry
+                    end
+                    pcall(function()
+                        box:SetAttribute("LegionesRangeBox", true)
+                        box:SetAttribute("LegionesHeadRange", true)
+                    end)
+                    box.Size = Vector3.new(size, size, size)
+                    box.CFrame = CFrame.new(head.Position)
+                    pcall(function() box.CanQuery = false end)
+                    pcall(function() box.CollisionGroup = head.CollisionGroup end)
+                    box.Transparency = show and alpha or 1
+                    count = count + 1
+                end
+            end
+        end
+    end
+    for character, entry in pairs(headRangeRuntime.boxes) do
+        if not seen[character] then
+            local box = entry.box
+            if box and box.Parent then pcall(function() box:Destroy() end) end
+            headRangeRuntime.boxes[character] = nil
+        end
+    end
+    headRangeRuntime.count = count
+end
+
 -- 独立近战自瞄状态：与枪械锁定（activeTarget/aimLook）完全隔离，
 -- 避免近战在打的时候被枪械锁定、静默瞄准或“启用自瞄”开关影响。
 local meleeTarget = nil
@@ -1472,18 +1586,29 @@ local function computeBoxAssistState()
     local hit = workspace:Raycast(rayOrigin, rayDirection * 5000, params)
     local wallDistance = hit and (hit.Position - rayOrigin).Magnitude or math.huge
     local bestBox, bestT = nil, math.huge
-    for _, entry in pairs(enemyRangeRuntime.boxes) do
-        local box = entry.box
-        if box and box.Parent then
-            local t = rayIntersectBox(rayOrigin, rayDirection, box)
-            if t and t < bestT then bestBox, bestT = box, t end
+    local function scanBoxes(boxes)
+        for _, entry in pairs(boxes) do
+            local box = entry.box
+            if box and box.Parent then
+                local t = rayIntersectBox(rayOrigin, rayDirection, box)
+                if t and t < bestT then bestBox, bestT = box, t end
+            end
         end
     end
+    scanBoxes(enemyRangeRuntime.boxes)
+    scanBoxes(headRangeRuntime.boxes)
     if not bestBox or bestT >= wallDistance then return nil end
     local entity = findEntityByCharacter(bestBox.Parent)
     if not entity or not isTargetable(entity) then return nil end
-    -- 取离准星射线最近的身体部位，改道角度最小
-    local part = nearestBodyPartToRay(entity.Character, rayOrigin, rayDirection) or getSilentAimPart(entity)
+    local headBox = false
+    pcall(function() headBox = bestBox:GetAttribute("LegionesHeadRange") == true end)
+    -- 头部盒只吸附到真实头部；普通盒取离准星射线最近的身体部位，改道角度最小
+    local part = nil
+    if headBox then
+        part = findBodyPart(entity.Character, "Head") or nearestBodyPartToRay(entity.Character, rayOrigin, rayDirection)
+    else
+        part = nearestBodyPartToRay(entity.Character, rayOrigin, rayDirection) or getSilentAimPart(entity)
+    end
     if not part or not part.Parent then return nil end
     local origin = camera.CFrame.Position
     local aimPosition = predictAimPosition(camera, entity, part, info.projectileSpeed, info.projectileGravity)
@@ -1498,7 +1623,7 @@ local function computeBoxAssistState()
         targetUserId = userIdOf(entity),
         targetName = nameOf(entity, userIdOf(entity)),
         partName = part.Name,
-        assist = "range",
+        assist = headBox and "headrange" or "range",
     }
 end
 
@@ -1533,6 +1658,7 @@ local trackingRuntime = {
     aimPosition = nil,
     localCharacter = nil,
     characters = {},
+    allies = {},
     characterAt = 0,
     lastTarget = nil,
     lastError = nil,
@@ -1691,6 +1817,11 @@ local function getActiveAimState()
         local ok, state = pcall(getBoxAssistState)
         if ok and state then return state end
     end
+    -- 头部受击盒吸附：独立于敌人范围，只吸附头部盒 → 真实头部
+    if Config.HEAD_RANGE_ON == true and Config.HEAD_RANGE_ASSIST ~= false then
+        local ok, state = pcall(getBoxAssistState)
+        if ok and state then return state end
+    end
     return nil
 end
 
@@ -1698,16 +1829,116 @@ local function refreshTrackingCharacters()
     local now = os.clock()
     if now - trackingRuntime.characterAt < 0.25 then return end
     trackingRuntime.characterAt = now
-    local list = {}
+    local enemies, allies = {}, {}
+    local localEntity = getLocalEntity()
+    local localTeam = teamOf(LocalPlayer.UserId)
     local ok, entities = pcall(getAllEntities)
     if ok and type(entities) == "table" then
         for _, entity in pairs(entities) do
-            if entity.Character and entity.Character.Parent then
-                table.insert(list, entity.Character)
+            local character = entity.Character
+            if character and character.Parent then
+                local ally = entity == localEntity
+                if not ally and Config.AIM_IGNORE_ALLY and localTeam ~= nil then
+                    local otherTeam = teamOf(userIdOf(entity))
+                    if otherTeam ~= nil and otherTeam == localTeam then ally = true end
+                end
+                if ally then
+                    table.insert(allies, character)
+                else
+                    table.insert(enemies, character)
+                end
             end
         end
     end
-    trackingRuntime.characters = list
+    trackingRuntime.characters = enemies
+    trackingRuntime.allies = allies
+end
+
+-- 子弹碰撞过滤（queryParams hook 用）：
+--   BULLET_PIERCE      → FilterType=Include，只与敌人角色相交（穿墙，含 hitscan 武器）
+--   IGNORE_ALLY_HITBOX → 保持 Exclude，但把队友角色也加进去（队友不再挡子弹）
+-- queryParams 返回的 RaycastParams 会被游戏缓存复用，所以第一次见到时快照原始
+-- FilterType / FilterDescendantsInstances，之后每次按当前开关重新计算并写回。
+local shotFilterRuntime = {
+    hook = false,
+    hooked = {},
+    hookCount = 0,
+    calls = 0,
+    base = setmetatable({}, { __mode = "k" }),
+    last = nil,
+    lastError = nil,
+    appliedPierce = false,
+    appliedAlly = false,
+}
+
+local function captureShotFilterBase(params, shooter)
+    local snap = shotFilterRuntime.base[params]
+    if snap then return snap end
+    local filterType = params.FilterType
+    local list = nil
+    if filterType == Enum.RaycastFilterType.Include then
+        -- 缓存对象可能被旧版穿墙逻辑改成了 Include：按原逻辑重建 Exclude 基线
+        filterType = Enum.RaycastFilterType.Exclude
+        list = {}
+        if typeof(shooter) == "Instance" then table.insert(list, shooter) end
+        if typeof(shooter) == "Instance" then
+            local screen = shooter:FindFirstChild("ActiveScreen")
+            if screen and screen:IsA("ObjectValue") and screen.Value then
+                table.insert(list, screen.Value)
+            end
+        end
+        local world = workspace:FindFirstChild("World")
+        if world then
+            local effects = world:FindFirstChild("Effects")
+            if effects then table.insert(list, effects) end
+        end
+    else
+        local current = params.FilterDescendantsInstances
+        list = type(current) == "table" and table.clone(current) or {}
+    end
+    snap = { filterType = filterType, list = list }
+    shotFilterRuntime.base[params] = snap
+    return snap
+end
+
+local function applyShotFilter(params, shooter)
+    if typeof(params) ~= "RaycastParams" then return false end
+    local snap = captureShotFilterBase(params, shooter)
+    local pierce = Config.BULLET_PIERCE == true
+    local ignoreAlly = Config.IGNORE_ALLY_HITBOX == true
+    if not pierce and not ignoreAlly then
+        params.FilterType = snap.filterType
+        params.FilterDescendantsInstances = snap.list
+        shotFilterRuntime.appliedPierce = false
+        shotFilterRuntime.appliedAlly = false
+        shotFilterRuntime.last = { pierce = false, ally = false, count = #snap.list }
+        return false
+    end
+    refreshTrackingCharacters()
+    if pierce then
+        local list = trackingRuntime.characters or {}
+        if #list > 0 then
+            params.FilterType = Enum.RaycastFilterType.Include
+            params.FilterDescendantsInstances = list
+        else
+            params.FilterType = Enum.RaycastFilterType.Exclude
+            params.FilterDescendantsInstances = {}
+        end
+        shotFilterRuntime.appliedPierce = true
+        shotFilterRuntime.appliedAlly = false
+        shotFilterRuntime.last = { pierce = true, ally = false, count = #list }
+    else
+        params.FilterType = snap.filterType
+        local list = table.clone(snap.list)
+        for _, character in ipairs(trackingRuntime.allies or {}) do
+            if not table.find(list, character) then table.insert(list, character) end
+        end
+        params.FilterDescendantsInstances = list
+        shotFilterRuntime.appliedPierce = false
+        shotFilterRuntime.appliedAlly = true
+        shotFilterRuntime.last = { pierce = false, ally = true, count = #list }
+    end
+    return true
 end
 
 -- 子弹追踪的拦截方向求解：以子弹的「出膛原点 + 已飞行时间」为基准。
@@ -1787,20 +2018,11 @@ local function steerShot(shot)
     if (origin - root.Position).Magnitude > 16 then return end
 
     if pierce then
-        refreshTrackingCharacters()
         local params = shot.Params
         trackingRuntime.parmType = typeof(params)
         if typeof(params) == "RaycastParams" then
-            local characters = trackingRuntime.characters
-            pcall(function()
-                if #characters > 0 then
-                    params.FilterType = Enum.RaycastFilterType.Include
-                    params.FilterDescendantsInstances = characters
-                else
-                    params.FilterType = Enum.RaycastFilterType.Exclude
-                    params.FilterDescendantsInstances = {}
-                end
-            end)
+            -- 与 queryParams hook 共用同一套过滤：只与敌人角色相交
+            pcall(applyShotFilter, params, nil)
         end
     end
 
@@ -1905,6 +2127,195 @@ local function cleanupTrackingHook()
     trackingRuntime.hook = false
 end
 
+-- 子弹碰撞过滤 hook：ProjectilePresentation 内部的 queryParams。
+-- 它返回的 RaycastParams 同时用于：
+--   投射物：shot.Params（updateShot 每帧 Raycast）
+--   hitscan（SniperRifle / AntiMaterialRifle）：Predict 里的直射线 Raycast
+-- 所以在这一层改过滤，穿墙对 hitscan 也生效；队友角色也能在这里排除。
+local function findQueryParamsFunctions()
+    local found = {}
+    if type(getgc) ~= "function" then return found end
+    for _, value in ipairs(getgc(true)) do
+        if type(value) == "function" and not shotFilterRuntime.hooked[value] then
+            local ok, name = pcall(debug.info, value, "n")
+            if ok and name == "queryParams" then
+                local ups = debug.getupvalues and debug.getupvalues(value)
+                if not ups or #ups >= 8 then
+                    found[#found + 1] = value
+                end
+            end
+        end
+    end
+    return found
+end
+
+local function installShotFilterHook()
+    if shotFilterRuntime.hook then return true end
+    local list = findQueryParamsFunctions()
+    if #list == 0 then
+        shotFilterRuntime.lastError = "queryParams not found"
+        task.delay(2, function()
+            if not shotFilterRuntime.hook then pcall(installShotFilterHook) end
+        end)
+        return false
+    end
+    local hooked = 0
+    for _, fn in ipairs(list) do
+        if not shotFilterRuntime.hooked[fn] then
+            local cloned = nil
+            local okInstall = pcall(function()
+                cloned = clonefunction(fn)
+                hookfunction(fn, function(shooter, variant, ...)
+                    local params = cloned(shooter, variant, ...)
+                    shotFilterRuntime.calls = shotFilterRuntime.calls + 1
+                    if variant == nil then
+                        local okApply, err = pcall(applyShotFilter, params, shooter)
+                        if not okApply then shotFilterRuntime.lastError = tostring(err) end
+                    end
+                    return params
+                end)
+            end)
+            if okInstall and cloned then
+                shotFilterRuntime.hooked[fn] = { fn = fn, cloned = cloned }
+                shotFilterRuntime.hookCount = shotFilterRuntime.hookCount + 1
+                hooked = hooked + 1
+            end
+        end
+    end
+    if hooked == 0 then
+        shotFilterRuntime.lastError = "hookfunction failed"
+        return false
+    end
+    shotFilterRuntime.hook = true
+    return true
+end
+
+local function cleanupShotFilterHook()
+    if not shotFilterRuntime.hook then return end
+    for _, entry in pairs(shotFilterRuntime.hooked) do
+        pcall(function() replacefunction(entry.fn, entry.cloned) end)
+    end
+    -- 还原被改过的缓存 RaycastParams，避免卸载后子弹仍然穿墙
+    for params, snap in pairs(shotFilterRuntime.base) do
+        pcall(function()
+            params.FilterType = snap.filterType
+            params.FilterDescendantsInstances = snap.list
+        end)
+    end
+    shotFilterRuntime.hook = false
+    shotFilterRuntime.appliedPierce = false
+    shotFilterRuntime.appliedAlly = false
+end
+
+-- ============================================================================
+-- 武器射速 / 蓄力时间 / 近战攻速（客户端侧 hook；服务端是否接受需实测）
+-- ============================================================================
+local ballisticsRuntime = {
+    hook = false,
+    hooked = {},
+    hookCount = 0,
+    fireCalls = 0,
+    chargeCalls = 0,
+    lastBase = nil,
+    lastResult = nil,
+    lastError = nil,
+}
+
+local function installBallisticsHook()
+    if ballisticsRuntime.hook then return true end
+    local okReq, WB = pcall(function()
+        return require(ReplicatedStorage.Shared.Data.Weapons.WeaponBallistics)
+    end)
+    if not okReq or type(WB) ~= "table" then
+        ballisticsRuntime.lastError = "WeaponBallistics unavailable"
+        return false
+    end
+
+    local function wrap(name, factory)
+        local fn = WB[name]
+        if type(fn) ~= "function" or ballisticsRuntime.hooked[name] then return false end
+        local cloned = clonefunction(fn)
+        if not cloned then return false end
+        local ok = pcall(hookfunction, fn, factory(cloned))
+        if not ok then
+            ballisticsRuntime.lastError = "hookfunction failed: " .. name
+            return false
+        end
+        ballisticsRuntime.hooked[name] = { fn = fn, cloned = cloned }
+        ballisticsRuntime.hookCount = ballisticsRuntime.hookCount + 1
+        return true
+    end
+
+    wrap("FireInterval", function(cloned)
+        return function(...)
+            local interval, extra = cloned(...)
+            ballisticsRuntime.fireCalls = ballisticsRuntime.fireCalls + 1
+            if type(interval) == "number" then
+                ballisticsRuntime.lastBase = interval
+                if Config.WEAPON_SPEED_ON == true then
+                    local mult = math.clamp(tonumber(Config.WEAPON_FIRE_RATE_MULT) or 1, 1, 4)
+                    interval = interval / mult
+                end
+                ballisticsRuntime.lastResult = interval
+            end
+            return interval, extra
+        end
+    end)
+
+    wrap("ChargeInterval", function(cloned)
+        return function(...)
+            local interval = cloned(...)
+            ballisticsRuntime.chargeCalls = ballisticsRuntime.chargeCalls + 1
+            if type(interval) == "number" and Config.CHARGE_SPEED_ON == true then
+                local mult = math.clamp(tonumber(Config.CHARGE_SPEED_MULT) or 0.5, 0.1, 1)
+                interval = interval * mult
+            end
+            return interval
+        end
+    end)
+
+    ballisticsRuntime.hook = ballisticsRuntime.hookCount > 0
+    return ballisticsRuntime.hook
+end
+
+local function cleanupBallisticsHook()
+    if not ballisticsRuntime.hook then return end
+    for _, entry in pairs(ballisticsRuntime.hooked) do
+        pcall(replacefunction, entry.fn, entry.cloned)
+    end
+    ballisticsRuntime.hook = false
+end
+
+-- 近战攻速：把本地角色正在播放的 M1 攻击动画速度乘以倍率（缩短前摇/后摇）
+local meleeSpeedRuntime = { lastError = nil, adjusted = 0 }
+local function applyMeleeAnimSpeed(entity)
+    if Config.MELEE_SPEED_ON ~= true then return end
+    if not entity or not entity.Character then return end
+    local info = getWeaponInfo(entity)
+    if not info or info.isMelee ~= true then return end
+    local def = info.definition
+    local anims = def and def.Animations
+    local m1 = anims and anims.M1
+    if type(m1) ~= "table" then return end
+    local ids = {}
+    for _, id in pairs(m1) do
+        if type(id) == "string" then ids[id] = true end
+    end
+    local humanoid = entity.Character:FindFirstChildOfClass("Humanoid")
+    local animator = humanoid and humanoid:FindFirstChildOfClass("Animator")
+    if not animator then return end
+    local ok, tracks = pcall(function() return animator:GetPlayingAnimationTracks() end)
+    if not ok or type(tracks) ~= "table" then return end
+    local mult = math.clamp(tonumber(Config.MELEE_SPEED_MULT) or 1.5, 1, 3)
+    for _, track in ipairs(tracks) do
+        local anim = track.Animation
+        if anim and ids[anim.AnimationId] then
+            pcall(function() track:AdjustSpeed(mult) end)
+            meleeSpeedRuntime.adjusted = meleeSpeedRuntime.adjusted + 1
+        end
+    end
+end
+
 -- 让每条 WeaponAim 上报都指向静默目标（含游戏自身 0.12s keepalive），
 -- 否则服务端会用相机真实方向校验 Shot，导致 InvalidShotAim 拒绝。
 local function handleAimReport(payload)
@@ -1938,7 +2349,7 @@ local function handleOutgoingWeaponCommand(payload)
         featureRuntime.lastShotOrigin = payload.Origin
         last.origin = { x = payload.Origin.X, y = payload.Origin.Y, z = payload.Origin.Z }
     end
-    if not Config.SILENT_AIM and Config.TRACKING ~= true and Config.ENEMY_RANGE_ON ~= true then return end
+    if not Config.SILENT_AIM and Config.TRACKING ~= true and Config.ENEMY_RANGE_ON ~= true and Config.HEAD_RANGE_ON ~= true then return end
 
     local ok, err = pcall(function()
         local state = getActiveAimState()
@@ -1968,6 +2379,8 @@ local function handleOutgoingWeaponCommand(payload)
         last.assist = state.assist
         if state.assist == "range" then
             featureRuntime.boxAssistRedirects = (featureRuntime.boxAssistRedirects or 0) + 1
+        elseif state.assist == "headrange" then
+            featureRuntime.headRangeRedirects = (featureRuntime.headRangeRedirects or 0) + 1
         end
         featureRuntime.silentRedirects = featureRuntime.silentRedirects + 1
     end)
@@ -2035,7 +2448,7 @@ local function installFeatureRuntime()
         local baseCall = original
         local function hookedCameraAimPoint(camera, definition, paramsArg)
             local dir, aimPoint = baseCall(camera, definition, paramsArg)
-            if not Config.SILENT_AIM and Config.TRACKING ~= true and Config.ENEMY_RANGE_ON ~= true then
+            if not Config.SILENT_AIM and Config.TRACKING ~= true and Config.ENEMY_RANGE_ON ~= true and Config.HEAD_RANGE_ON ~= true then
                 return dir, aimPoint
             end
             local ok, state = pcall(getActiveAimState)
@@ -2169,6 +2582,8 @@ local function cleanupFeatureRuntime()
         end)
     end
     pcall(cleanupTrackingHook)
+    pcall(cleanupShotFilterHook)
+    pcall(cleanupBallisticsHook)
 end
 
 -- 命中部位监视：包装网络层 WeaponHit.Fire，只记录命中部位名，
@@ -2275,12 +2690,15 @@ local function collectRangeBoxes()
     for _, entry in pairs(enemyRangeRuntime.boxes) do
         if entry.box then table.insert(set, entry.box) end
     end
+    for _, entry in pairs(headRangeRuntime.boxes) do
+        if entry.box then table.insert(set, entry.box) end
+    end
     return set
 end
 
 local function fixBoxHitReport(report)
     if type(report) ~= "table" then return end
-    if Config.ENEMY_RANGE_ON ~= true then return end
+    if Config.ENEMY_RANGE_ON ~= true and Config.HEAD_RANGE_ON ~= true then return end
     local uid = report.TargetUserId
     if type(uid) ~= "number" or uid == 0 then return end
     local pos = report.Position
@@ -2400,6 +2818,8 @@ installFeatureRuntime()
 pcall(installHitMonitor)
 pcall(installHitReportFix)
 pcall(installTrackingHook)
+pcall(installShotFilterHook)
+pcall(installBallisticsHook)
 
 local function getFeatureDebug()
     return {
@@ -2447,6 +2867,36 @@ local function getFeatureDebug()
         hookCount = trackingRuntime.hookCount or 0,
         shotProbe = trackingRuntime.shotProbe or "",
         bulletPierce = Config.BULLET_PIERCE == true,
+        ignoreAllyHitbox = Config.IGNORE_ALLY_HITBOX == true,
+        shotFilterHook = shotFilterRuntime.hook,
+        shotFilterHookCount = shotFilterRuntime.hookCount or 0,
+        shotFilterCalls = shotFilterRuntime.calls or 0,
+        shotFilterAppliedPierce = shotFilterRuntime.appliedPierce,
+        shotFilterAppliedAlly = shotFilterRuntime.appliedAlly,
+        shotFilterLast = shotFilterRuntime.last,
+        shotFilterError = shotFilterRuntime.lastError,
+        ballisticsHook = ballisticsRuntime.hook,
+        ballisticsHookCount = ballisticsRuntime.hookCount or 0,
+        ballisticsFireCalls = ballisticsRuntime.fireCalls or 0,
+        ballisticsChargeCalls = ballisticsRuntime.chargeCalls or 0,
+        ballisticsLastBase = ballisticsRuntime.lastBase,
+        ballisticsLastResult = ballisticsRuntime.lastResult,
+        ballisticsError = ballisticsRuntime.lastError,
+        weaponSpeedOn = Config.WEAPON_SPEED_ON == true,
+        weaponFireRateMult = Config.WEAPON_FIRE_RATE_MULT,
+        chargeSpeedOn = Config.CHARGE_SPEED_ON == true,
+        chargeSpeedMult = Config.CHARGE_SPEED_MULT,
+        meleeSpeedOn = Config.MELEE_SPEED_ON == true,
+        meleeSpeedMult = Config.MELEE_SPEED_MULT,
+        meleeSpeedAdjusted = meleeSpeedRuntime.adjusted,
+        meleeSpeedError = meleeSpeedRuntime.lastError,
+        headRangeOn = Config.HEAD_RANGE_ON == true,
+        headRange = Config.HEAD_RANGE,
+        headRangeAssist = Config.HEAD_RANGE_ASSIST ~= false,
+        headRangeShow = Config.HEAD_RANGE_SHOW ~= false,
+        headRangeTransparency = Config.HEAD_RANGE_TRANSPARENCY,
+        headRangeBoxes = headRangeRuntime.count,
+        headRangeRedirects = featureRuntime.headRangeRedirects or 0,
         enemyRangeOn = Config.ENEMY_RANGE_ON == true,
         enemyRange = Config.ENEMY_RANGE,
         enemyRangeAssist = Config.ENEMY_RANGE_ASSIST ~= false,
@@ -2563,6 +3013,12 @@ local function render(dt)
         rangeErrorWarned = true
         warn("[LegionesHelper] enemy range error: " .. tostring(rangeErr))
     end
+    local headRangeOk, headRangeErr = pcall(updateHeadRange, localAlive and localEntity or nil)
+    if not headRangeOk and not rangeErrorWarned then
+        rangeErrorWarned = true
+        warn("[LegionesHelper] head range error: " .. tostring(headRangeErr))
+    end
+    pcall(applyMeleeAnimSpeed, localAlive and localEntity or nil)
     centerDot.Visible = fovCircle.Visible or silentCircle.Visible or trackCircle.Visible
     if centerDot.Visible then
         centerDot.Position = center
@@ -3554,6 +4010,15 @@ safeBuild("功能", function()
             Config.BULLET_PIERCE = v == true
         end,
     })
+    pierceSection:Toggle({
+        Title = "无视队友碰撞箱",
+        Desc = "把队友角色从本地子弹的碰撞过滤里排除：队友不再挡住你的子弹（只影响本地子弹射线，不改服务器和其他玩家）",
+        Icon = "users",
+        Value = Config.IGNORE_ALLY_HITBOX == true,
+        Callback = function(v)
+            Config.IGNORE_ALLY_HITBOX = v == true
+        end,
+    })
 
     local rangeSection = FeatureTab:Section({
         Title = "敌人范围",
@@ -3608,6 +4073,116 @@ safeBuild("功能", function()
         Step = 0.05,
         Callback = function(v)
             Config.RANGE_CIRCLE_TRANSPARENCY = math.clamp(tonumber(v) or 0.55, 0, 1)
+        end,
+    })
+
+    local headRangeSection = FeatureTab:Section({
+        Title = "头部范围",
+        Desc = "单独扩大敌人头部的受击范围（只作用于头部，独立于敌人范围）",
+        Icon = "target",
+        Opened = true,
+    })
+    headRangeSection:Toggle({
+        Title = "启用头部范围",
+        Desc = "在每个存活敌人的头部位置挂一个透明方块：准星落在方块内会被吸附到真实头部（同敌人范围的机制，"
+            .. "服务器只认模型命中，所以靠吸附把子弹改道到头部）",
+        Icon = "target",
+        Value = Config.HEAD_RANGE_ON,
+        Callback = function(v)
+            Config.HEAD_RANGE_ON = v == true
+        end,
+    })
+    headRangeSection:Toggle({
+        Title = "头部受击盒吸附",
+        Desc = "开启时准星落在头部盒内会把子弹改道到敌人真实头部；关闭后弹道跟随准星，但打在盒上不掉血",
+        Icon = "crosshair",
+        Value = Config.HEAD_RANGE_ASSIST ~= false,
+        Callback = function(v)
+            Config.HEAD_RANGE_ASSIST = v == true
+        end,
+    })
+    headRangeSection:Slider({
+        Title = "头部盒边长（studs）",
+        Desc = "1.5 ~ 12 可调",
+        IsTooltip = true,
+        Value = { Min = 1.5, Max = 12, Default = Config.HEAD_RANGE },
+        Step = 0.5,
+        Callback = function(v)
+            Config.HEAD_RANGE = math.clamp(tonumber(v) or 4, 1.5, 12)
+        end,
+    })
+    headRangeSection:Slider({
+        Title = "头部盒透明度",
+        Desc = "0 不透明 ~ 1 完全透明",
+        IsTooltip = true,
+        Value = { Min = 0, Max = 1, Default = Config.HEAD_RANGE_TRANSPARENCY },
+        Step = 0.05,
+        Callback = function(v)
+            Config.HEAD_RANGE_TRANSPARENCY = math.clamp(tonumber(v) or 0.55, 0, 1)
+        end,
+    })
+
+    local weaponSpeedSection = FeatureTab:Section({
+        Title = "武器速率",
+        Desc = "本地缩短射速间隔 / 蓄力时间 / 近战动画速度（是否被服务端接受以实测为准）",
+        Icon = "zap",
+        Opened = true,
+    })
+    weaponSpeedSection:Toggle({
+        Title = "武器射速加速",
+        Desc = "把本地射速间隔按倍数缩短（FireInterval / 倍数）；射速仍可能被服务端校验限制",
+        Icon = "zap",
+        Value = Config.WEAPON_SPEED_ON == true,
+        Callback = function(v)
+            Config.WEAPON_SPEED_ON = v == true
+        end,
+    })
+    weaponSpeedSection:Slider({
+        Title = "射速倍数",
+        Desc = "1 ~ 4（实际间隔 = 原间隔 / 倍数）",
+        IsTooltip = true,
+        Value = { Min = 1, Max = 4, Default = Config.WEAPON_FIRE_RATE_MULT },
+        Step = 0.1,
+        Callback = function(v)
+            Config.WEAPON_FIRE_RATE_MULT = math.clamp(tonumber(v) or 1.5, 1, 4)
+        end,
+    })
+    weaponSpeedSection:Toggle({
+        Title = "蓄力加速",
+        Desc = "缩短蓄力类武器（Plasma / 狙击蓄力等）的蓄力间隔",
+        Icon = "timer",
+        Value = Config.CHARGE_SPEED_ON == true,
+        Callback = function(v)
+            Config.CHARGE_SPEED_ON = v == true
+        end,
+    })
+    weaponSpeedSection:Slider({
+        Title = "蓄力时间倍率",
+        Desc = "0.1 ~ 1，越小越快",
+        IsTooltip = true,
+        Value = { Min = 0.1, Max = 1, Default = Config.CHARGE_SPEED_MULT },
+        Step = 0.05,
+        Callback = function(v)
+            Config.CHARGE_SPEED_MULT = math.clamp(tonumber(v) or 0.5, 0.1, 1)
+        end,
+    })
+    weaponSpeedSection:Toggle({
+        Title = "近战攻速加速",
+        Desc = "加快本地近战攻击动画的播放速度，缩短前摇与后摇（服务端命中校验可能仍按原速）",
+        Icon = "swords",
+        Value = Config.MELEE_SPEED_ON == true,
+        Callback = function(v)
+            Config.MELEE_SPEED_ON = v == true
+        end,
+    })
+    weaponSpeedSection:Slider({
+        Title = "近战动画速度倍数",
+        Desc = "1 ~ 3",
+        IsTooltip = true,
+        Value = { Min = 1, Max = 3, Default = Config.MELEE_SPEED_MULT },
+        Step = 0.1,
+        Callback = function(v)
+            Config.MELEE_SPEED_MULT = math.clamp(tonumber(v) or 1.5, 1, 3)
         end,
     })
 
@@ -3703,6 +4278,7 @@ destroy = function()
         centerDot = nil
     end
     pcall(destroyEnemyRangeBoxes)
+    pcall(destroyHeadRangeBoxes)
     if Window then
         pcall(function() Window:Destroy() end)
         Window = nil
