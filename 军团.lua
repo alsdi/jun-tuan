@@ -56,6 +56,10 @@ local ProjectilePresentation = safeRequire(ReplicatedStorage:FindFirstChild("Cli
 local CharacterMovementConstants = safeRequire(ReplicatedStorage:FindFirstChild("Shared")
     and ReplicatedStorage.Shared:FindFirstChild("Constants")
     and ReplicatedStorage.Shared.Constants:FindFirstChild("CharacterMovementConstants"))
+local ProjectileVisual = safeRequire(ReplicatedStorage:FindFirstChild("Shared")
+    and ReplicatedStorage.Shared:FindFirstChild("Data")
+    and ReplicatedStorage.Shared.Data:FindFirstChild("Weapons")
+    and ReplicatedStorage.Shared.Data.Weapons:FindFirstChild("ProjectileVisual"))
 local AimPoseConstants = safeRequire(ReplicatedStorage:FindFirstChild("Shared")
     and ReplicatedStorage.Shared:FindFirstChild("Constants")
     and ReplicatedStorage.Shared.Constants:FindFirstChild("AimPoseConstants"))
@@ -106,6 +110,18 @@ local DEFAULT_CONFIG = {
     JUMP_POWER_MULT = 2.0, -- 高跳力度倍数
     NO_DASH_COOLDOWN = false, -- 无冷却闪避
     SHOW_FOV = true,       -- 在屏幕中心画出当前生效的 FOV 圈（静默开时画静默 FOV）
+    VISIBLE_PART_AIM = true, -- 只打露出的部位：目标进掩体时锁露出的部位，完全被挡住则该目标不参与锁定
+    TRACKING = false,      -- 子弹追踪：出膛后每帧把本地子弹方向弯向锁定目标
+    TRACKING_PART = "Head",-- 子弹追踪的击中部位：Head / Body
+    TRACKING_FOV = 300,    -- 子弹追踪的屏幕像素半径
+    TRACKING_AUTO_LOCK = false, -- 子弹追踪选敌：true=离自己最近；false=离准心最近（目标进掩体后重选）
+    TRACKING_ADS_ONLY = true,   -- 子弹追踪仅在开镜时生效
+    BULLET_PIERCE = false, -- 子弹穿墙：本地子弹只与角色碰撞，可穿墙命中
+    ENEMY_RANGE_ON = false,-- 敌人范围：在存活敌人周围生成受击盒，扩大受击面积
+    ENEMY_RANGE = 10,      -- 敌人受击盒边长（studs，10~50 可调）
+    ENEMY_RANGE_ASSIST = true, -- 受击盒吸附：准星落在盒内时把子弹改道到身体（盒子本身不拦子弹）
+    RANGE_CIRCLE_SHOW = true,       -- 显示敌人受击盒（半透明方形体）
+    RANGE_CIRCLE_TRANSPARENCY = 0.55, -- 敌人受击盒透明度（0 不透明 ~ 1 完全透明）
 }
 
 local Config = {}
@@ -130,6 +146,8 @@ local function loadSavedConfig()
         "AIM_IGNORE_ALLY", "AUTO_LOCK_NEAREST", "WALL_RECOGNITION", "AIM_ADS_ONLY", "PREDICT_AIM",
         "SILENT_AIM", "HIGH_JUMP", "NO_DASH_COOLDOWN", "SHOW_FOV", "TARGET_DOT",
         "MELEE_AIM", "MELEE_SELECT_NEAREST",
+        "VISIBLE_PART_AIM", "TRACKING", "TRACKING_AUTO_LOCK", "TRACKING_ADS_ONLY",
+        "BULLET_PIERCE", "ENEMY_RANGE_ON", "ENEMY_RANGE_ASSIST", "RANGE_CIRCLE_SHOW",
     }
     for _, key in ipairs(boolKeys) do
         if type(data[key]) == "boolean" then
@@ -141,6 +159,9 @@ local function loadSavedConfig()
     end
     if data.MELEE_AIM_PART == "Head" or data.MELEE_AIM_PART == "Body" then
         Config.MELEE_AIM_PART = data.MELEE_AIM_PART
+    end
+    if data.TRACKING_PART == "Head" or data.TRACKING_PART == "Body" then
+        Config.TRACKING_PART = data.TRACKING_PART
     end
 
     local function applyNumber(key, minValue, maxValue, integer)
@@ -160,6 +181,9 @@ local function loadSavedConfig()
     applyNumber("SILENT_FOV", 40, 1600, true)
     applyNumber("HIT_HEAD_CHANCE", 0, 100, true)
     applyNumber("AUTO_LOCK_RANGE", 30, 3000, true)
+    applyNumber("TRACKING_FOV", 40, 1600, true)
+    applyNumber("ENEMY_RANGE", 10, 50, true)
+    applyNumber("RANGE_CIRCLE_TRANSPARENCY", 0, 1, false)
     return true
 end
 
@@ -202,6 +226,11 @@ local function configSignature()
         tostring(Config.HIT_HEAD_CHANCE),
         tostring(Config.HIGH_JUMP), tostring(Config.JUMP_POWER_MULT),
         tostring(Config.NO_DASH_COOLDOWN), tostring(Config.SHOW_FOV), tostring(Config.TARGET_DOT),
+        tostring(Config.VISIBLE_PART_AIM), tostring(Config.TRACKING), tostring(Config.TRACKING_PART),
+        tostring(Config.TRACKING_FOV), tostring(Config.TRACKING_AUTO_LOCK), tostring(Config.TRACKING_ADS_ONLY),
+        tostring(Config.BULLET_PIERCE), tostring(Config.ENEMY_RANGE_ON), tostring(Config.ENEMY_RANGE),
+        tostring(Config.ENEMY_RANGE_ASSIST),
+        tostring(Config.RANGE_CIRCLE_SHOW), tostring(Config.RANGE_CIRCLE_TRANSPARENCY),
     }, "|")
 end
 
@@ -266,13 +295,33 @@ local function userIdOf(entity)
     return nil
 end
 
+-- 受击盒（敌人范围）是挂在角色下的额外方块，名字与真实部位同名，查找真实部位时必须跳过它。
+local function isRangeBoxPart(part)
+    if not part then return false end
+    local ok, value = pcall(function() return part:GetAttribute("LegionesRangeBox") end)
+    return ok and value == true
+end
+
+local function findBodyPart(character, ...)
+    if not character then return nil end
+    local names = { ... }
+    for _, child in ipairs(character:GetChildren()) do
+        if child:IsA("BasePart") and not isRangeBoxPart(child) then
+            for _, name in ipairs(names) do
+                if child.Name == name then return child end
+            end
+        end
+    end
+    return nil
+end
+
 local function targetPartOf(entity)
     local character = entity and entity.Character
     if character then
-        local head = character:FindFirstChild("Head")
-        if head and head:IsA("BasePart") then return head end
-        local torso = character:FindFirstChild("UpperTorso")
-        if torso and torso:IsA("BasePart") then return torso end
+        local head = findBodyPart(character, "Head")
+        if head then return head end
+        local torso = findBodyPart(character, "UpperTorso")
+        if torso then return torso end
     end
     local root = entity and entity.RootPart
     if root and root:IsA("BasePart") then return root end
@@ -284,15 +333,13 @@ local function aimPartOf(entity, partName)
     if not character then return nil end
     local wanted = partName or Config.AIM_PART
     if wanted == "Body" then
-        local torso = character:FindFirstChild("UpperTorso")
-            or character:FindFirstChild("Torso")
-            or character:FindFirstChild("LowerTorso")
-        if torso and torso:IsA("BasePart") then return torso end
+        local torso = findBodyPart(character, "UpperTorso", "Torso", "LowerTorso")
+        if torso then return torso end
     else
-        local head = character:FindFirstChild("Head")
-        if head and head:IsA("BasePart") then return head end
-        local torso = character:FindFirstChild("UpperTorso")
-        if torso and torso:IsA("BasePart") then return torso end
+        local head = findBodyPart(character, "Head")
+        if head then return head end
+        local torso = findBodyPart(character, "UpperTorso")
+        if torso then return torso end
     end
     local root = entity.RootPart
     if root and root:IsA("BasePart") then return root end
@@ -756,6 +803,112 @@ targetRing.Color = Color3.fromRGB(255, 64, 64)
 targetRing.Transparency = 0.7
 targetRing.Visible = false
 
+-- 子弹追踪 FOV 圈（品红）：追踪生效时显示它的选敌范围
+local trackCircle = Drawing.new("Circle")
+trackCircle.Thickness = 1.5
+trackCircle.NumSides = 64
+trackCircle.Filled = false
+trackCircle.Color = Color3.fromRGB(255, 64, 255)
+trackCircle.Transparency = 0.65
+trackCircle.Visible = false
+
+-- 敌人受击盒：开启「敌人范围」后，在每个存活敌人的角色下挂一个可被子弹
+-- Raycast 命中的透明方块。命中该方块时客户端会把命中解析到该敌人实体
+-- （HitPartName = 方块名），从而扩大受击面积；方块本身即范围显示。
+local enemyRangeRuntime = { boxes = {}, count = 0 }
+
+local function destroyEnemyRangeBoxes()
+    for _, entry in pairs(enemyRangeRuntime.boxes) do
+        local box = entry.box
+        if box and box.Parent then pcall(function() box:Destroy() end) end
+    end
+    enemyRangeRuntime.boxes = {}
+    enemyRangeRuntime.count = 0
+end
+
+local function enemyRangePartName(entity)
+    -- 受击盒名字决定命中部位：跟随当前瞄准部位设置（Head / 躯干）
+    local part = aimPartOf(entity)
+    if part and part.Name == "Head" then return "Head" end
+    return "UpperTorso"
+end
+
+local function updateEnemyRange(localEntity)
+    local enabled = Config.ENEMY_RANGE_ON == true
+    if not enabled then
+        if enemyRangeRuntime.count > 0 or next(enemyRangeRuntime.boxes) ~= nil then
+            destroyEnemyRangeBoxes()
+        end
+        return
+    end
+    local size = math.clamp(tonumber(Config.ENEMY_RANGE) or 10, 10, 50)
+    local alpha = math.clamp(tonumber(Config.RANGE_CIRCLE_TRANSPARENCY) or 0.55, 0, 1)
+    local show = Config.RANGE_CIRCLE_SHOW ~= false
+    local localTeam = localEntity and teamOf(LocalPlayer.UserId) or nil
+    local seen = {}
+    local count = 0
+    for _, entity in pairs(getAllEntities()) do
+        if entity ~= localEntity then
+            local character = entity.Character
+            local root = entity.RootPart
+            if character and character.Parent and root and root.Parent and isTargetable(entity) then
+                local ally = false
+                if Config.AIM_IGNORE_ALLY and localTeam ~= nil then
+                    local otherTeam = teamOf(userIdOf(entity))
+                    if otherTeam ~= nil and otherTeam == localTeam then ally = true end
+                end
+                if not ally then
+                    seen[character] = true
+                    local entry = enemyRangeRuntime.boxes[character]
+                    local name = enemyRangePartName(entity)
+                    local box = entry and entry.box
+                    if box and (box.Parent ~= character or box.Name ~= name) then
+                        pcall(function() box:Destroy() end)
+                        box = nil
+                        entry = nil
+                    end
+                    if not box then
+                        box = Instance.new("Part")
+                        box.Anchored = true
+                        box.CanCollide = false
+                        box.CanTouch = false
+                        -- 盒子不参与物理射线：否则子弹会打在盒面上被服务端几何校验拒掉
+                        -- （客户端有击中提示但不扣血）。命中检测改由脚本自己做
+                        -- 射线-盒相交（见 computeBoxAssistState），子弹本身要打到真实模型。
+                        box.CanQuery = false
+                        box.Massless = true
+                        box.CastShadow = false
+                        box.Material = Enum.Material.SmoothPlastic
+                        box.Color = Color3.fromRGB(80, 220, 255)
+                        box.TopSurface = Enum.SurfaceType.Smooth
+                        box.BottomSurface = Enum.SurfaceType.Smooth
+                        box.Name = name
+                        box.Parent = character
+                        entry = { box = box }
+                        enemyRangeRuntime.boxes[character] = entry
+                    end
+                    box.Name = name
+                    pcall(function() box:SetAttribute("LegionesRangeBox", true) end)
+                    box.Size = Vector3.new(size, size, size)
+                    box.CFrame = CFrame.new(root.Position)
+                    pcall(function() box.CanQuery = false end)
+                    pcall(function() box.CollisionGroup = root.CollisionGroup end)
+                    box.Transparency = show and alpha or 1
+                    count = count + 1
+                end
+            end
+        end
+    end
+    for character, entry in pairs(enemyRangeRuntime.boxes) do
+        if not seen[character] then
+            local box = entry.box
+            if box and box.Parent then pcall(function() box:Destroy() end) end
+            enemyRangeRuntime.boxes[character] = nil
+        end
+    end
+    enemyRangeRuntime.count = count
+end
+
 -- 独立近战自瞄状态：与枪械锁定（activeTarget/aimLook）完全隔离，
 -- 避免近战在打的时候被枪械锁定、静默瞄准或“启用自瞄”开关影响。
 local meleeTarget = nil
@@ -857,11 +1010,17 @@ local function predictAimPosition(camera, entity, part, projectileSpeed, project
     local gravity = type(projectileGravity) == "number" and projectileGravity or 0
     local halfGravity = Vector3.new(0, gravity * 0.5, 0)
 
+    -- 目标只按自身速度移动；重力只作用于子弹：
+    --   子弹在 t 时刻的位置 = origin + dir*speed*t + halfGravity*t²
+    -- 所以命中条件是 |target(t) - origin - halfGravity*t²| = speed*t。
+    -- （之前把 halfGravity 加在目标位置上，方向反了：带弹道下坠的武器
+    --   提前量会偏掉整整 g*t²，高速水平目标打不中也与此有关。）
     local function positionAt(t)
-        return position + velocity * t + halfGravity * (t * t)
+        return position + velocity * t
     end
     local function travelError(t)
-        return (positionAt(t) - origin).Magnitude - projectileSpeed * t
+        local bulletDrop = halfGravity * (t * t)
+        return (positionAt(t) - origin - bulletDrop).Magnitude - projectileSpeed * t
     end
 
     local maxTime = 3
@@ -903,6 +1062,78 @@ end
 -- 选敌模式语义（与设置卡一致）：
 --   AUTO_LOCK_NEAREST = true  -> 按离自己最近选敌，忽略准心 FOV 圈，只在 AUTO_LOCK_RANGE 内；
 --   AUTO_LOCK_NEAREST = false -> 按屏幕准心最近选敌，严格限制在准心 FOV 圈内并保持锁定。
+--------------------------------------------------------------------------------
+-- 掩体露头检测：敌人进入掩体时，锁定真正露在视线里的部位；
+-- 所有部位都被挡住时返回 nil，让该敌人完全退出锁定（不瞄准、不消耗子弹）。
+--------------------------------------------------------------------------------
+local EXPOSED_PART_ORDER = {
+    "Head", "UpperTorso", "Torso", "LowerTorso",
+    "RightUpperArm", "LeftUpperArm", "RightLowerArm", "LeftLowerArm",
+    "RightUpperLeg", "LeftUpperLeg", "RightLowerLeg", "LeftLowerLeg",
+    "RightHand", "LeftHand", "RightFoot", "LeftFoot",
+}
+
+local exposedCache = { at = 0, map = {} }
+
+local function isPartExposed(camera, localEntity, targetCharacter, part)
+    if not part or not part.Parent then return false end
+    local origin = camera.CFrame.Position
+    local delta = part.Position - origin
+    if delta.Magnitude < 0.5 then return true end
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.IgnoreWater = true
+    local filter = {}
+    if localEntity and localEntity.Character then
+        table.insert(filter, localEntity.Character)
+    end
+    params.FilterDescendantsInstances = filter
+    local hit = workspace:Raycast(origin, delta, params)
+    if not hit then return true end
+    return hit.Instance:IsDescendantOf(targetCharacter)
+end
+
+local function getExposedPart(camera, localEntity, targetEntity, preferredPart)
+    local character = targetEntity and targetEntity.Character
+    if not camera or not character or not character.Parent then return nil end
+    local now = os.clock()
+    if now - exposedCache.at > 0.05 then
+        exposedCache.at = now
+        exposedCache.map = {}
+    end
+    local cached = exposedCache.map[targetEntity]
+    if cached ~= nil then
+        if cached == false then return nil end
+        if cached.Parent and cached:IsDescendantOf(character) then return cached end
+    end
+    local found = nil
+    if preferredPart and preferredPart.Parent and preferredPart:IsA("BasePart")
+        and isPartExposed(camera, localEntity, character, preferredPart) then
+        found = preferredPart
+    end
+    if not found then
+        for _, partName in ipairs(EXPOSED_PART_ORDER) do
+            local candidatePart = character:FindFirstChild(partName)
+            if candidatePart and candidatePart:IsA("BasePart")
+                and isPartExposed(camera, localEntity, character, candidatePart) then
+                found = candidatePart
+                break
+            end
+        end
+    end
+    if not found then
+        for _, child in ipairs(character:GetChildren()) do
+            if child:IsA("BasePart") and child.Name ~= "HumanoidRootPart"
+                and isPartExposed(camera, localEntity, character, child) then
+                found = child
+                break
+            end
+        end
+    end
+    exposedCache.map[targetEntity] = found or false
+    return found
+end
+
 local function buildAimCandidates(camera, center, localEntity, localTeam, meleeMode, partName)
     local candidates = {}
     local origin = camera.CFrame.Position
@@ -926,9 +1157,14 @@ local function buildAimCandidates(camera, center, localEntity, localTeam, meleeM
             end
             if teamOk then
                 local part = aimPartOf(entity, partName)
+                local exposed = false
+                if part and Config.VISIBLE_PART_AIM then
+                    part = getExposedPart(camera, localEntity, entity, part)
+                    exposed = part ~= nil
+                end
                 if part then
                     local wallOk = true
-                    if not Config.WALL_RECOGNITION then
+                    if not exposed and not Config.WALL_RECOGNITION then
                         local ok, visible = pcall(hasLineOfSight, camera, localEntity, entity, part)
                         wallOk = ok and visible == true
                     end
@@ -998,6 +1234,11 @@ local function makeFallbackTargetEntry(camera, localEntity, localTeam, entity, m
     end
     local part = aimPartOf(entity, partName) or (previous and previous.part)
     if not part or not part.Parent then return nil end
+    if Config.VISIBLE_PART_AIM then
+        local exposedPart = getExposedPart(camera, localEntity, entity, part)
+        if not exposedPart then return nil end
+        part = exposedPart
+    end
     local root = entity.RootPart
     local localRoot = localEntity and localEntity.RootPart
     local localPos = (localRoot and localRoot.Parent and localRoot.Position)
@@ -1039,6 +1280,7 @@ local clonedCameraAimPoint = nil
 local originalGetDashCooldown = nil
 local dashCooldownTable = nil
 local featureErrorWarned = false
+local rangeErrorWarned = false
 local silentAimCache = { at = 0, aimPosition = nil, direction = nil, origin = nil, targetUserId = nil, partName = nil }
 
 local function isShotAction(action)
@@ -1051,15 +1293,12 @@ local function getSilentAimPart(entity)
     local chance = tonumber(Config.HIT_HEAD_CHANCE) or 70
     local part = nil
     if math.random(1, 100) <= chance then
-        part = character:FindFirstChild("Head")
+        part = findBodyPart(character, "Head")
     end
-    if not part or not part:IsA("BasePart") then
-        part = character:FindFirstChild("UpperTorso")
-            or character:FindFirstChild("Torso")
-            or character:FindFirstChild("LowerTorso")
-            or character:FindFirstChild("Head")
+    if not part then
+        part = findBodyPart(character, "UpperTorso", "Torso", "LowerTorso", "Head")
     end
-    if part and part:IsA("BasePart") then return part end
+    if part then return part end
     local root = entity.RootPart
     if root and root:IsA("BasePart") then return root end
     return nil
@@ -1096,6 +1335,13 @@ local function getSilentAimTarget()
     if Config.AIM_IGNORE_ALLY and localTeam ~= nil then
         local entityTeam = teamOf(userIdOf(entry.entity))
         if entityTeam ~= nil and entityTeam == localTeam then return nil end
+    end
+    -- 露头检测：静默瞄准同样只打露出来的部位，完全被挡住则放弃该目标。
+    if Config.VISIBLE_PART_AIM and entry.part and entry.part.Parent then
+        local exposedPart = getExposedPart(camera, localEntity, entry.entity, entry.part)
+        if not exposedPart then return nil end
+        entry.part = exposedPart
+        entry.position = exposedPart.Position
     end
     -- 墙后识别关闭时，静默目标也必须在视线内（与普通自瞄共用同一个开关）。
     if not Config.WALL_RECOGNITION and entry.part and entry.part.Parent then
@@ -1141,12 +1387,529 @@ local function getSilentAimState()
     return data
 end
 
+--------------------------------------------------------------------------------
+-- 敌人范围「受击盒吸附」：纯手动瞄准时，准星射线打到受击盒就把这一发改道到
+-- 盒内敌人的真实部位（与静默瞄准走同一条 CameraAimPoint + 出站 Shot 通道）。
+-- 服务端对命中点有几何校验（横向容差 2.5 studs、capsule 容差 0.25~1.25），
+-- 把上报点改到盒面会被拒（客户端有击中提示但不扣血），只有让子弹真的飞到
+-- 身体上，命中上报才成立。
+--------------------------------------------------------------------------------
+local boxAssistCache = { at = 0, data = nil, hits = 0 }
+
+local function findEntityByCharacter(character)
+    if not character then return nil end
+    local ok, all = pcall(getAllEntities)
+    if not ok or type(all) ~= "table" then return nil end
+    for _, entity in pairs(all) do
+        if entity.Character == character then return entity end
+    end
+    return nil
+end
+
+local function rayIntersectBox(origin, direction, box)
+    local pos = box.Position
+    local half = box.Size * 0.5
+    local tmin, tmax = 0, math.huge
+    for _, axis in ipairs({ "X", "Y", "Z" }) do
+        local o = origin[axis]
+        local d = direction[axis]
+        local lo = pos[axis] - half[axis]
+        local hi = pos[axis] + half[axis]
+        if math.abs(d) < 1e-6 then
+            if o < lo or o > hi then return nil end
+        else
+            local t1 = (lo - o) / d
+            local t2 = (hi - o) / d
+            if t1 > t2 then t1, t2 = t2, t1 end
+            if t1 > tmin then tmin = t1 end
+            if t2 < tmax then tmax = t2 end
+            if tmin > tmax then return nil end
+        end
+    end
+    return tmin
+end
+
+local function nearestBodyPartToRay(character, origin, direction)
+    if not character then return nil end
+    local best, bestDist = nil, math.huge
+    for _, partName in ipairs(EXPOSED_PART_ORDER) do
+        local part = findBodyPart(character, partName)
+        if part and part.Parent then
+            local v = part.Position - origin
+            if v:Dot(direction) > 0 then
+                local d = (v - direction * v:Dot(direction)).Magnitude
+                if d < bestDist then best, bestDist = part, d end
+            end
+        end
+    end
+    return best
+end
+
+local function computeBoxAssistState()
+    local camera = workspace.CurrentCamera
+    if not camera then return nil end
+    local localEntity = getLocalEntity()
+    if not localEntity or not isAlive(localEntity) then return nil end
+    local info = getWeaponInfo(localEntity)
+    if info.equipped == false then return nil end
+    if info.isMelee then return nil end
+    local viewport = camera.ViewportSize
+    local rayOrigin = camera.CFrame.Position
+    local rayDirection = camera.CFrame.LookVector
+    local okRay, ray = pcall(camera.ViewportPointToRay, camera, Vector2.new(viewport.X * 0.5, viewport.Y * 0.5))
+    if okRay and typeof(ray) == "Ray" then
+        rayOrigin = ray.Origin
+        rayDirection = ray.Direction.Unit
+    end
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.IgnoreWater = true
+    params.RespectCanCollide = false
+    local filter = {}
+    if localEntity.Character then table.insert(filter, localEntity.Character) end
+    params.FilterDescendantsInstances = filter
+    -- 盒子 CanQuery=false，物理射线只会命中掩体；被掩体挡住就不吸附。
+    local hit = workspace:Raycast(rayOrigin, rayDirection * 5000, params)
+    local wallDistance = hit and (hit.Position - rayOrigin).Magnitude or math.huge
+    local bestBox, bestT = nil, math.huge
+    for _, entry in pairs(enemyRangeRuntime.boxes) do
+        local box = entry.box
+        if box and box.Parent then
+            local t = rayIntersectBox(rayOrigin, rayDirection, box)
+            if t and t < bestT then bestBox, bestT = box, t end
+        end
+    end
+    if not bestBox or bestT >= wallDistance then return nil end
+    local entity = findEntityByCharacter(bestBox.Parent)
+    if not entity or not isTargetable(entity) then return nil end
+    -- 取离准星射线最近的身体部位，改道角度最小
+    local part = nearestBodyPartToRay(entity.Character, rayOrigin, rayDirection) or getSilentAimPart(entity)
+    if not part or not part.Parent then return nil end
+    local origin = camera.CFrame.Position
+    local aimPosition = predictAimPosition(camera, entity, part, info.projectileSpeed, info.projectileGravity)
+        or part.Position
+    local delta = aimPosition - origin
+    if delta.Magnitude < 0.01 then return nil end
+    return {
+        aimPosition = aimPosition,
+        direction = delta.Unit,
+        origin = origin,
+        entity = entity,
+        targetUserId = userIdOf(entity),
+        targetName = nameOf(entity, userIdOf(entity)),
+        partName = part.Name,
+        assist = "range",
+    }
+end
+
+local function getBoxAssistState()
+    local now = os.clock()
+    if boxAssistCache.data and (now - boxAssistCache.at) < 0.05 then
+        return boxAssistCache.data
+    end
+    local ok, result = pcall(computeBoxAssistState)
+    local data = ok and result or nil
+    boxAssistCache.at = now
+    boxAssistCache.data = data
+    if data then boxAssistCache.hits = boxAssistCache.hits + 1 end
+    return data
+end
+
+--------------------------------------------------------------------------------
+-- 子弹追踪 / 子弹穿墙
+-- 直接 hook ProjectilePresentation 内部的 updateShot：在调用原逻辑之前，
+-- 把还在飞的本地子弹方向弯向锁定点（子弹追踪）；
+-- 或把该子弹的碰撞过滤改成只与角色相交，从而实现穿墙命中（子弹穿墙）。
+--------------------------------------------------------------------------------
+local trackingRuntime = {
+    hook = false,
+    originalFn = nil,
+    clonedFn = nil,
+    hookSet = {},
+    hooks = {},
+    hookCount = 0,
+    steered = 0,
+    active = false,
+    aimPosition = nil,
+    localCharacter = nil,
+    characters = {},
+    characterAt = 0,
+    lastTarget = nil,
+    lastError = nil,
+    stage = nil,
+    stats = { evaluated = 0, exposed = 0, candidates = 0 },
+}
+
+local trackingCache = { at = 0, data = nil }
+
+local function getTrackingTarget()
+    local camera = workspace.CurrentCamera
+    if not camera then trackingRuntime.stage = "noCamera" return nil end
+    local localEntity = getLocalEntity()
+    if not localEntity or not isAlive(localEntity) then trackingRuntime.stage = "notAlive" return nil end
+    local info = getWeaponInfo(localEntity)
+    if info.equipped == false then trackingRuntime.stage = "unequipped" return nil end
+    if info.isMelee then trackingRuntime.stage = "melee" return nil end
+    if Config.TRACKING_ADS_ONLY ~= false and info.aimed ~= true then trackingRuntime.stage = "notAimed" return nil end
+    trackingRuntime.stats = { evaluated = 0, exposed = 0, candidates = 0 }
+
+    local localTeam = teamOf(LocalPlayer.UserId)
+    local localRoot = localEntity.RootPart
+    local localPos = (localRoot and localRoot.Parent and localRoot.Position) or camera.CFrame.Position
+    local camPos = camera.CFrame.Position
+    local viewport = camera.ViewportSize
+    local center = Vector2.new(viewport.X * 0.5, viewport.Y * 0.5)
+    local fovLimit = tonumber(Config.TRACKING_FOV) or 300
+    local autoNearest = Config.TRACKING_AUTO_LOCK == true
+    local hardLimit = nil
+    if autoNearest then
+        local autoRange = tonumber(Config.AUTO_LOCK_RANGE) or 600
+        if not hardLimit or autoRange < hardLimit then hardLimit = autoRange end
+    end
+
+    -- 单个实体的可打性评估：存活、敌对、距离、部位露出/墙后判断。
+    local function evaluate(entity)
+        if not entity or entity == localEntity then return nil end
+        trackingRuntime.stats.evaluated = trackingRuntime.stats.evaluated + 1
+        local character = entity.Character
+        if not character or not character.Parent then return nil end
+        if not isTargetable(entity) then return nil end
+        if Config.AIM_IGNORE_ALLY and localTeam ~= nil then
+            local otherTeam = teamOf(userIdOf(entity))
+            if otherTeam ~= nil and otherTeam == localTeam then return nil end
+        end
+        local root = entity.RootPart
+        local pos = (root and root.Parent and root.Position) or (character.PrimaryPart and character.PrimaryPart.Position)
+        if not pos then return nil end
+        local selfDistance = (pos - localPos).Magnitude
+        if hardLimit and selfDistance > hardLimit then return nil end
+        local part = nil
+        if Config.VISIBLE_PART_AIM then
+            part = getExposedPart(camera, localEntity, entity, nil)
+            if part then trackingRuntime.stats.exposed = trackingRuntime.stats.exposed + 1 end
+            if not part then return nil end
+        else
+            part = aimPartOf(entity, Config.TRACKING_PART)
+            if not part then return nil end
+            if not Config.WALL_RECOGNITION then
+                local okVisible, visible = pcall(hasLineOfSight, camera, localEntity, entity, part)
+                if okVisible and visible ~= true then return nil end
+            end
+        end
+        local screen = camera:WorldToViewportPoint(part.Position)
+        local onScreen = screen.Z > 0 and screen.X >= 0 and screen.Y >= 0
+            and screen.X <= viewport.X and screen.Y <= viewport.Y
+        local screenDistance = (Vector2.new(screen.X, screen.Y) - center).Magnitude
+        if not autoNearest and (not onScreen or screenDistance > fovLimit) then return nil end
+        return {
+            entity = entity,
+            part = part,
+            selfDistance = selfDistance,
+            screenDistance = screenDistance,
+        }
+    end
+
+    -- 保持锁定：上次目标还有可打部位就继续打它，开火途中不因别人更近而换人。
+    local entry = nil
+    local previous = trackingRuntime.lastTarget
+    if previous and previous.entity then entry = evaluate(previous.entity) end
+
+    if not entry then
+        local best = nil
+        local okAll, all = pcall(getAllEntities)
+        if okAll and type(all) == "table" then
+            for _, entity in pairs(all) do
+                local candidate = evaluate(entity)
+                if candidate then
+                    if autoNearest then
+                        if not best or candidate.selfDistance < best.selfDistance then best = candidate end
+                    else
+                        if not best or candidate.screenDistance < best.screenDistance then best = candidate end
+                    end
+                end
+            end
+        end
+        entry = best
+    end
+
+    if not entry then
+        trackingRuntime.lastTarget = nil
+        trackingRuntime.stage = "noCandidate"
+        return nil
+    end
+    trackingRuntime.stats.candidates = trackingRuntime.stats.candidates + 1
+    trackingRuntime.stage = "ok"
+    trackingRuntime.lastTarget = { entity = entry.entity, part = entry.part }
+    local aimPosition = predictAimPosition(camera, entry.entity, entry.part, info.projectileSpeed, info.projectileGravity)
+        or entry.part.Position
+    local camDelta = aimPosition - camPos
+    return {
+        aimPosition = aimPosition,
+        origin = camPos,
+        direction = (camDelta.Magnitude > 0.001) and camDelta.Unit or camera.CFrame.LookVector,
+        entity = entry.entity,
+        partName = entry.part and entry.part.Name or nil,
+        targetUserId = userIdOf(entry.entity),
+        targetName = nameOf(entry.entity, userIdOf(entry.entity)),
+    }
+end
+
+local function getTrackingState()
+    local now = os.clock()
+    if trackingCache.data and (now - trackingCache.at) < 0.06 then
+        return trackingCache.data
+    end
+    local data = nil
+    if Config.TRACKING == true then
+        local ok, result = pcall(getTrackingTarget)
+        if ok then
+            data = result
+            if not result then trackingRuntime.stage = trackingRuntime.stage or "noCandidate" end
+        else
+            trackingRuntime.lastError = "tracking: " .. tostring(result)
+        end
+    end
+    trackingCache.at = now
+    trackingCache.data = data
+    return data
+end
+
+-- 静默瞄准与子弹追踪共用同一条「出站报文 + 相机射线重定向」通道：
+-- 任一开启都让本地弹道、命中上报与 Shot 方向一致，服务端才不会拒包（InvalidShotAim）。
+local function getActiveAimState()
+    if Config.SILENT_AIM == true then
+        local state = getSilentAimState()
+        if state then return state end
+    end
+    if Config.TRACKING == true then
+        local ok, state = pcall(getTrackingState)
+        if ok and state then return state end
+    end
+    -- 受击盒吸附：自瞄/静默/追踪都没有目标时兜底，纯手动瞄准打盒子也会改道到身体。
+    -- 由 ENEMY_RANGE_ASSIST 单独控制，关掉后弹道完全跟随准星。
+    if Config.ENEMY_RANGE_ON == true and Config.ENEMY_RANGE_ASSIST ~= false then
+        local ok, state = pcall(getBoxAssistState)
+        if ok and state then return state end
+    end
+    return nil
+end
+
+local function refreshTrackingCharacters()
+    local now = os.clock()
+    if now - trackingRuntime.characterAt < 0.25 then return end
+    trackingRuntime.characterAt = now
+    local list = {}
+    local ok, entities = pcall(getAllEntities)
+    if ok and type(entities) == "table" then
+        for _, entity in pairs(entities) do
+            if entity.Character and entity.Character.Parent then
+                table.insert(list, entity.Character)
+            end
+        end
+    end
+    trackingRuntime.characters = list
+end
+
+-- 子弹追踪的拦截方向求解：以子弹的「出膛原点 + 已飞行时间」为基准。
+-- 引擎的 updateShot 每帧按
+--   pos(T) = Origin + Direction * Speed * T + Y * (Gravity * T * T * 0.5)
+-- 重新计算子弹位置（T = GetServerTimeNow() - shot.Started），改 Direction 后
+-- 整条弹道都会绕 Origin 转动。所以这里解的是「在绝对时间 T 时子弹正好落到
+-- 目标提前点上」的方向：
+--   |target(dt) - Origin - halfGravity*T²| = Speed*T,  T = elapsed + dt
+-- 旧实现以 LastPosition 为原点解，又按 |target+0.5*g*t²-O| 把重力加在目标上，
+-- 两者都和引擎公式对不上，方向每改一次子弹就被挪走一段，移动目标命中率很差。
+local function solveShotAim(shot, entity, part)
+    if not part or not part.Parent then return nil end
+    local origin = shot.Origin
+    local speed = tonumber(shot.Speed)
+    if typeof(origin) ~= "Vector3" or not speed or speed <= 0 then return nil end
+    local started = tonumber(shot.Started)
+    if not started then return nil end
+    local gravity = tonumber(shot.Gravity) or 0
+    local halfGravity = Vector3.new(0, gravity * 0.5, 0)
+    local elapsed = math.max(0, workspace:GetServerTimeNow() - started)
+    local position = part.Position
+    local velocity = getSmoothedVelocity(entity, part)
+    local function targetAt(dt)
+        return position + velocity * dt
+    end
+    local function travelError(dt)
+        local total = elapsed + dt
+        return (targetAt(dt) - origin - halfGravity * (total * total)).Magnitude - speed * total
+    end
+    local dt = nil
+    if travelError(0) <= 0 then
+        dt = 0
+    else
+        local lo, hi = 0, nil
+        local step = 0.02
+        local previous = 0
+        local t = step
+        while t <= 3 do
+            if travelError(t) <= 0 then
+                lo, hi = previous, t
+                break
+            end
+            previous = t
+            t = t + step
+        end
+        if hi then
+            for _ = 1, 14 do
+                local mid = (lo + hi) * 0.5
+                if travelError(mid) <= 0 then hi = mid else lo = mid end
+            end
+            dt = (lo + hi) * 0.5
+        else
+            dt = math.clamp((position - origin).Magnitude / speed - elapsed, 0, 3)
+        end
+    end
+    local total = elapsed + dt
+    local delta = targetAt(dt) - origin - halfGravity * (total * total)
+    if delta.Magnitude < 0.0001 then return nil end
+    return delta.Unit
+end
+
+local function steerShot(shot)
+    if type(shot) ~= "table" then return end
+    local pierce = Config.BULLET_PIERCE == true
+    local tracking = trackingRuntime.active == true
+    if not pierce and not tracking then return end
+    if shot.Released or shot.Finished or shot.ConfirmedPosition or shot.StopAfterFrame then return end
+    local origin = shot.Origin
+    local lastPosition = shot.LastPosition
+    if typeof(origin) ~= "Vector3" or typeof(lastPosition) ~= "Vector3" then return end
+    -- 只处理本地打出的子弹：出膛点贴在本地角色附近
+    local localCharacter = trackingRuntime.localCharacter
+    if not localCharacter or not localCharacter.Parent then return end
+    local root = localCharacter.PrimaryPart or localCharacter:FindFirstChild("HumanoidRootPart")
+    if not root then return end
+    if (origin - root.Position).Magnitude > 16 then return end
+
+    if pierce then
+        refreshTrackingCharacters()
+        local params = shot.Params
+        trackingRuntime.parmType = typeof(params)
+        if typeof(params) == "RaycastParams" then
+            local characters = trackingRuntime.characters
+            pcall(function()
+                if #characters > 0 then
+                    params.FilterType = Enum.RaycastFilterType.Include
+                    params.FilterDescendantsInstances = characters
+                else
+                    params.FilterType = Enum.RaycastFilterType.Exclude
+                    params.FilterDescendantsInstances = {}
+                end
+            end)
+        end
+    end
+
+    if tracking then
+        local target = trackingRuntime.lastTarget
+        local direction = nil
+        if target and target.part and target.part.Parent then
+            direction = solveShotAim(shot, target.entity, target.part)
+        end
+        if typeof(direction) ~= "Vector3" and typeof(trackingRuntime.aimPosition) == "Vector3" then
+            -- 拿不到目标时退回相机提前量，但同样按出膛原点换算方向（不能用 LastPosition）
+            local delta = trackingRuntime.aimPosition - origin
+            if delta.Magnitude > 0.05 then direction = delta.Unit end
+        end
+        if typeof(direction) == "Vector3" then
+            local current = shot.Direction
+            -- 只做前向弯曲，已经飞到目标身后的子弹不再拉回，避免轨迹反向
+            if typeof(current) ~= "Vector3" or current:Dot(direction) > 0 then
+                shot.Direction = direction
+                trackingRuntime.steered = trackingRuntime.steered + 1
+            end
+        end
+    end
+end
+
+local function findUpdateShotFunctions()
+    local found = {}
+    if type(getgc) ~= "function" then return found end
+    for _, value in ipairs(getgc(true)) do
+        if type(value) == "function" and not trackingRuntime.hookSet[value] then
+            local ok, name = pcall(debug.info, value, "n")
+            if ok and name == "updateShot" then
+                -- 真正的 updateShot 捕获 10 个 upvalue；同名的 3-upvalue 副本
+                -- 不会被调用（这正是之前 hookCalls 恒为 0 的原因）。
+                local ups = debug.getupvalues and debug.getupvalues(value)
+                if not ups or #ups >= 8 then
+                    found[#found + 1] = value
+                end
+            end
+        end
+    end
+    return found
+end
+
+local function installTrackingHook()
+    if trackingRuntime.hook then return true end
+    local list = {}
+    for _ = 1, 6 do
+        list = findUpdateShotFunctions()
+        if #list > 0 then break end
+        task.wait(0.12)
+    end
+    if #list == 0 then
+        trackingRuntime.lastError = "updateShot not found"
+        task.delay(2, function()
+            if not trackingRuntime.hook then pcall(installTrackingHook) end
+        end)
+        return false
+    end
+    local hooked = 0
+    for _, fn in ipairs(list) do
+        if not trackingRuntime.hookSet[fn] then
+            local cloned = nil
+            local okInstall = pcall(function()
+                cloned = clonefunction(fn)
+                hookfunction(fn, function(shot, request, now)
+                    trackingRuntime.hookCalls = (trackingRuntime.hookCalls or 0) + 1
+                    if trackingRuntime.hookCalls <= 3 then
+                        local info = {}
+                        if type(shot) == "table" then
+                            for k, v in pairs(shot) do info[#info + 1] = tostring(k) .. "=" .. typeof(v) end
+                        else
+                            info[1] = "shotType=" .. typeof(shot)
+                        end
+                        trackingRuntime.shotProbe = table.concat(info, ",")
+                    end
+                    pcall(steerShot, shot)
+                    return cloned(shot, request, now)
+                end)
+            end)
+            if okInstall and cloned then
+                trackingRuntime.hookSet[fn] = { fn = fn, cloned = cloned }
+                trackingRuntime.hooks[#trackingRuntime.hooks + 1] = fn
+                hooked = hooked + 1
+            end
+        end
+    end
+    if hooked == 0 then
+        trackingRuntime.lastError = "hookfunction failed"
+        return false
+    end
+    trackingRuntime.hook = true
+    trackingRuntime.hookCount = #trackingRuntime.hooks
+    return true
+end
+
+local function cleanupTrackingHook()
+    if not trackingRuntime.hook then return end
+    for _, entry in pairs(trackingRuntime.hookSet) do
+        pcall(function() replacefunction(entry.fn, entry.cloned) end)
+    end
+    trackingRuntime.hook = false
+end
+
 -- 让每条 WeaponAim 上报都指向静默目标（含游戏自身 0.12s keepalive），
 -- 否则服务端会用相机真实方向校验 Shot，导致 InvalidShotAim 拒绝。
 local function handleAimReport(payload)
     if type(payload) ~= "table" then return end
-    if not Config.SILENT_AIM then return end
-    local state = getSilentAimState()
+    local state = getActiveAimState()
     if not state then return end
     -- 用这次上报自带的相机原点算方向，保证 Origin / Pitch / Yaw 三者自洽
     local origin = payload.Origin
@@ -1171,10 +1934,14 @@ local function handleOutgoingWeaponCommand(payload)
         redirected = false,
     }
     featureRuntime.lastShot = last
-    if not Config.SILENT_AIM then return end
+    if typeof(payload.Origin) == "Vector3" then
+        featureRuntime.lastShotOrigin = payload.Origin
+        last.origin = { x = payload.Origin.X, y = payload.Origin.Y, z = payload.Origin.Z }
+    end
+    if not Config.SILENT_AIM and Config.TRACKING ~= true and Config.ENEMY_RANGE_ON ~= true then return end
 
     local ok, err = pcall(function()
-        local state = getSilentAimState()
+        local state = getActiveAimState()
         if not state then return end
         -- 游戏的 Shot.Direction 是「枪口 origin -> AimPoint」的收敛方向
         -- （WeaponBallistics.GetConvergingDirection），不是相机 look；
@@ -1198,6 +1965,10 @@ local function handleOutgoingWeaponCommand(payload)
         last.targetUserId = state.targetUserId
         last.targetName = state.targetName
         last.hitPart = state.partName
+        last.assist = state.assist
+        if state.assist == "range" then
+            featureRuntime.boxAssistRedirects = (featureRuntime.boxAssistRedirects or 0) + 1
+        end
         featureRuntime.silentRedirects = featureRuntime.silentRedirects + 1
     end)
     if not ok and not featureErrorWarned then
@@ -1264,8 +2035,10 @@ local function installFeatureRuntime()
         local baseCall = original
         local function hookedCameraAimPoint(camera, definition, paramsArg)
             local dir, aimPoint = baseCall(camera, definition, paramsArg)
-            if not Config.SILENT_AIM then return dir, aimPoint end
-            local ok, state = pcall(getSilentAimState)
+            if not Config.SILENT_AIM and Config.TRACKING ~= true and Config.ENEMY_RANGE_ON ~= true then
+                return dir, aimPoint
+            end
+            local ok, state = pcall(getActiveAimState)
             if not ok or not state then return dir, aimPoint end
             local cam = camera or workspace.CurrentCamera
             if not cam then return dir, aimPoint end
@@ -1395,6 +2168,7 @@ local function cleanupFeatureRuntime()
             CharacterMovementConstants.GroundJumpPower = BASE_GROUND_JUMP_POWER
         end)
     end
+    pcall(cleanupTrackingHook)
 end
 
 -- 命中部位监视：包装网络层 WeaponHit.Fire，只记录命中部位名，
@@ -1425,14 +2199,19 @@ local function installHitMonitor()
     local function hookedHit(payload, ...)
         if type(payload) == "table" then
             local part = payload.HitPartName
-            if part == nil and type(payload.Target) == "table" then
-                part = payload.Target.PartName
+            local uid = payload.TargetUserId
+            local pos = payload.Position
+            if type(payload.Target) == "table" then
+                part = part or payload.Target.PartName
+                uid = uid or payload.Target.UserId
             end
             if part ~= nil then
                 local log = hitMonitor.log
-                table.insert(log, tostring(part))
+                table.insert(log, tostring(part) .. "@" .. tostring(uid))
                 if #log > 20 then table.remove(log, 1) end
                 hitMonitor.lastHitPart = tostring(part)
+                hitMonitor.lastHitUserId = uid
+                hitMonitor.lastHitPosition = typeof(pos) == "Vector3" and { x = pos.X, y = pos.Y, z = pos.Z } or nil
             end
         end
         return original(payload, ...)
@@ -1448,8 +2227,179 @@ local function cleanupHitMonitor()
     end
 end
 
+-- 受击盒命中校正：子弹打到受击盒（敌人范围）时，客户端上报的命中点会落在盒子表面，
+-- 距敌人真实身体很远，服务端的回溯几何校验会拒收（RangedHitConstants 的容差只有
+-- 0.25~1.25 studs），表现为「命中却不掉血」。这里在 PackHitReport 打包之前，把上报
+-- 位置改到沿弹道最靠近目标真实部位的点，并把部位名换回真实部位名，让服务端校验通过。
+local hitFixRuntime = { hook = false, mode = nil, count = 0, fallbacks = 0, last = nil, error = nil }
+
+local function pointInPart(part, pos, margin)
+    local ok, rel = pcall(function() return part.CFrame:PointToObjectSpace(pos) end)
+    if not ok then return false end
+    local half = part.Size * 0.5
+    return math.abs(rel.X) <= half.X + margin
+        and math.abs(rel.Y) <= half.Y + margin
+        and math.abs(rel.Z) <= half.Z + margin
+end
+
+local function insideRealBody(character, pos)
+    for _, child in ipairs(character:GetChildren()) do
+        if child:IsA("BasePart") and not isRangeBoxPart(child) and pointInPart(child, pos, 1.0) then
+            return child
+        end
+    end
+    return nil
+end
+
+local function nearestRealPart(character, pos)
+    local best, bestDist = nil, math.huge
+    for _, child in ipairs(character:GetChildren()) do
+        if child:IsA("BasePart") and not isRangeBoxPart(child) then
+            local d = (child.Position - pos).Magnitude
+            if d < bestDist then best, bestDist = child, d end
+        end
+    end
+    return best
+end
+
+local function findEntityByUserId(uid)
+    if type(uid) ~= "number" or uid == 0 then return nil end
+    for _, entity in pairs(getAllEntities()) do
+        if userIdOf(entity) == uid then return entity end
+    end
+    return nil
+end
+
+local function collectRangeBoxes()
+    local set = {}
+    for _, entry in pairs(enemyRangeRuntime.boxes) do
+        if entry.box then table.insert(set, entry.box) end
+    end
+    return set
+end
+
+local function fixBoxHitReport(report)
+    if type(report) ~= "table" then return end
+    if Config.ENEMY_RANGE_ON ~= true then return end
+    local uid = report.TargetUserId
+    if type(uid) ~= "number" or uid == 0 then return end
+    local pos = report.Position
+    if typeof(pos) ~= "Vector3" then return end
+    local entity = findEntityByUserId(uid)
+    if not entity then return end
+    local character = entity.Character
+    if not character or not character.Parent then return end
+    -- 命中点本身就落在敌人真实身体上：不干预
+    if insideRealBody(character, pos) then return end
+    local partName = report.HitPartName
+    local realPart = (type(partName) == "string" and findBodyPart(character, partName)) or nearestRealPart(character, pos)
+    if not realPart then return end
+    local fromDist = (pos - realPart.Position).Magnitude
+    local origin = featureRuntime.lastShotOrigin
+    if typeof(origin) == "Vector3" then
+        local ray = pos - origin
+        if ray.Magnitude > 0.5 then
+            local dir = ray.Unit
+            local params = RaycastParams.new()
+            params.FilterType = Enum.RaycastFilterType.Exclude
+            local filter = collectRangeBoxes()
+            local localEntity = getLocalEntity()
+            if localEntity and localEntity.Character then table.insert(filter, localEntity.Character) end
+            params.FilterDescendantsInstances = filter
+            local okr, res = pcall(function() return workspace:Raycast(origin, dir * (ray.Magnitude + 16), params) end)
+            if okr and res and res.Instance and res.Instance.Parent then
+                if res.Instance:IsDescendantOf(character) and res.Instance:IsA("BasePart") and not isRangeBoxPart(res.Instance) then
+                    -- 弹道本来就会打到真实身体：把上报点换成那个真实命中点
+                    report.Position = res.Position
+                    report.Normal = res.Normal
+                    report.HitPartName = res.Instance.Name
+                    hitFixRuntime.count = hitFixRuntime.count + 1
+                    hitFixRuntime.last = { mode = "ray", uid = uid, to = res.Instance.Name, dist = fromDist, from = { x = pos.X, y = pos.Y, z = pos.Z } }
+                    return
+                end
+            end
+            -- 弹道本身打不到真实身体：取弹道上最靠近真实部位中心的点，仍在服务端容差内才接受
+            local t = (realPart.Position - origin):Dot(dir)
+            if t > 0 then
+                local onRay = origin + dir * t
+                local lateral = (onRay - realPart.Position).Magnitude
+                if lateral <= 2.0 then
+                    report.Position = onRay
+                    report.HitPartName = realPart.Name
+                    hitFixRuntime.count = hitFixRuntime.count + 1
+                    hitFixRuntime.last = { mode = "ray-clamped", uid = uid, to = realPart.Name, dist = fromDist, lateral = lateral, from = { x = pos.X, y = pos.Y, z = pos.Z } }
+                    return
+                end
+            end
+        end
+    end
+    -- 兜底：直接报到真实部位中心
+    report.Position = realPart.Position
+    report.HitPartName = realPart.Name
+    hitFixRuntime.fallbacks = hitFixRuntime.fallbacks + 1
+    hitFixRuntime.count = hitFixRuntime.count + 1
+    hitFixRuntime.last = { mode = "center", uid = uid, to = realPart.Name, dist = fromDist, from = { x = pos.X, y = pos.Y, z = pos.Z } }
+end
+
+local function installHitReportFix()
+    if hitFixRuntime.hook then return end
+    if not ProjectileVisual or type(ProjectileVisual.PackHitReport) ~= "function" then return end
+    local original = ProjectileVisual.PackHitReport
+    hitFixRuntime.original = original
+    local baseCall = original
+    local function hookedPackHitReport(report, ...)
+        if type(report) == "table" then
+            hitFixRuntime.reportCount = (hitFixRuntime.reportCount or 0) + 1
+            local p = report.Position
+            hitFixRuntime.lastReport = {
+                userId = report.TargetUserId,
+                part = report.HitPartName,
+                pos = typeof(p) == "Vector3" and { x = p.X, y = p.Y, z = p.Z } or nil,
+                at = os.clock(),
+            }
+        end
+        local ok, err = pcall(fixBoxHitReport, report)
+        if not ok then hitFixRuntime.error = tostring(err) end
+        return baseCall(report, ...)
+    end
+    if type(hookfunction) == "function" and type(clonefunction) == "function" then
+        local ok = pcall(function()
+            local cloned = clonefunction(original)
+            hookfunction(original, hookedPackHitReport)
+            baseCall = cloned
+            hitFixRuntime.cloned = cloned
+        end)
+        if ok then
+            hitFixRuntime.hook = true
+            hitFixRuntime.mode = "hookfunction"
+            return
+        end
+    end
+    local ok2 = pcall(function() ProjectileVisual.PackHitReport = hookedPackHitReport end)
+    if ok2 and ProjectileVisual.PackHitReport == hookedPackHitReport then
+        hitFixRuntime.hook = true
+        hitFixRuntime.mode = "table"
+    end
+end
+
+local function cleanupHitReportFix()
+    if not hitFixRuntime.hook then return end
+    pcall(function()
+        if hitFixRuntime.mode == "hookfunction" and hitFixRuntime.original and hitFixRuntime.cloned
+            and type(replacefunction) == "function" then
+            replacefunction(hitFixRuntime.original, hitFixRuntime.cloned)
+        elseif ProjectileVisual and hitFixRuntime.original then
+            ProjectileVisual.PackHitReport = hitFixRuntime.original
+        end
+    end)
+    hitFixRuntime.hook = false
+    hitFixRuntime.mode = nil
+end
+
 installFeatureRuntime()
 pcall(installHitMonitor)
+pcall(installHitReportFix)
+pcall(installTrackingHook)
 
 local function getFeatureDebug()
     return {
@@ -1461,6 +2411,8 @@ local function getFeatureDebug()
         cameraAimRedirects = featureRuntime.cameraAimRedirects,
         hitMonitor = hitMonitor.hook,
         lastHitPart = hitMonitor.lastHitPart,
+        lastHitUserId = hitMonitor.lastHitUserId,
+        lastHitPosition = hitMonitor.lastHitPosition,
         hitParts = table.concat(hitMonitor.log, ","),
         headshotMultiplier = (function()
             local entity = getLocalEntity()
@@ -1480,6 +2432,40 @@ local function getFeatureDebug()
         lastShot = featureRuntime.lastShot,
         currentDashReadyAt = dashCooldownTable and dashCooldownTable.Dash or nil,
         playerJumpPower = CharacterMovementConstants and CharacterMovementConstants.PlayerJumpPower or nil,
+        visiblePartAim = Config.VISIBLE_PART_AIM == true,
+        trackingEnabled = Config.TRACKING == true,
+        trackingHook = trackingRuntime.hook,
+        trackingActive = trackingRuntime.active == true,
+        trackingSteered = trackingRuntime.steered,
+        trackingPart = Config.TRACKING_PART,
+        trackingTarget = trackingRuntime.aimPosition ~= nil,
+        trackingTargetName = trackingCache.data and trackingCache.data.targetName or nil,
+        trackingTargetUserId = trackingCache.data and trackingCache.data.targetUserId or nil,
+        trackingPartName = trackingCache.data and trackingCache.data.partName or nil,
+        bulletPierceParams = trackingRuntime.parmType or nil,
+        hookCalls = trackingRuntime.hookCalls or 0,
+        hookCount = trackingRuntime.hookCount or 0,
+        shotProbe = trackingRuntime.shotProbe or "",
+        bulletPierce = Config.BULLET_PIERCE == true,
+        enemyRangeOn = Config.ENEMY_RANGE_ON == true,
+        enemyRange = Config.ENEMY_RANGE,
+        enemyRangeAssist = Config.ENEMY_RANGE_ASSIST ~= false,
+        enemyRangeBoxes = enemyRangeRuntime.count,
+        boxAssistHits = boxAssistCache.hits,
+        boxAssistRedirects = featureRuntime.boxAssistRedirects or 0,
+        hitReportFix = hitFixRuntime.hook,
+        hitReportFixMode = hitFixRuntime.mode,
+        hitReportFixCount = hitFixRuntime.count,
+        hitReportFallbacks = hitFixRuntime.fallbacks,
+        hitReportFixError = hitFixRuntime.error,
+        hitReportFixLast = hitFixRuntime.last,
+        hitReportCount = hitFixRuntime.reportCount or 0,
+        lastHitReport = hitFixRuntime.lastReport,
+        rangeCircleShow = Config.RANGE_CIRCLE_SHOW == true,
+        rangeCircleTransparency = Config.RANGE_CIRCLE_TRANSPARENCY,
+        trackingError = trackingRuntime.lastError,
+        trackingStage = trackingRuntime.stage,
+        trackingStats = trackingRuntime.stats,
     }
 end
 
@@ -1557,7 +2543,27 @@ local function render(dt)
         silentCircle.Position = center
         silentCircle.Radius = math.max(4, silentFov)
     end
-    centerDot.Visible = fovCircle.Visible or silentCircle.Visible
+    -- 子弹追踪：刷新运行时状态（是否生效 / 锁定点 / 本地角色），并画追踪 FOV 圈
+    trackingRuntime.localCharacter = localAlive and localEntity and localEntity.Character or nil
+    local trackingAllowed = Config.TRACKING == true and localAlive
+        and weaponInfo ~= nil and weaponInfo.equipped ~= false and weaponInfo.isMelee ~= true
+        and (Config.TRACKING_ADS_ONLY == false or weaponInfo.aimed == true)
+    local trackingState = trackingAllowed and getTrackingState() or nil
+    trackingRuntime.active = trackingState ~= nil
+    trackingRuntime.aimPosition = trackingState and trackingState.aimPosition or nil
+    local trackCircleOn = showFov and trackingAllowed
+    trackCircle.Visible = trackCircleOn
+    if trackCircleOn then
+        trackCircle.Position = center
+        trackCircle.Radius = math.max(4, tonumber(Config.TRACKING_FOV) or 300)
+    end
+    -- 敌人受击盒：开启后在存活敌人周围生成/更新透明方块（同时扩大受击面积）
+    local rangeOk, rangeErr = pcall(updateEnemyRange, localAlive and localEntity or nil)
+    if not rangeOk and not rangeErrorWarned then
+        rangeErrorWarned = true
+        warn("[LegionesHelper] enemy range error: " .. tostring(rangeErr))
+    end
+    centerDot.Visible = fovCircle.Visible or silentCircle.Visible or trackCircle.Visible
     if centerDot.Visible then
         centerDot.Position = center
     end
@@ -1843,15 +2849,15 @@ local function render(dt)
             dotEntity = meleeEntry.entity
         elseif activeTargetEntry and activeTargetEntry.entity then
             dotEntity = activeTargetEntry.entity
-        elseif Config.SILENT_AIM then
-            local silentState = getSilentAimState()
+        elseif Config.SILENT_AIM or Config.TRACKING then
+            local silentState = getActiveAimState()
             if silentState and silentState.entity then dotEntity = silentState.entity end
         end
         if dotEntity and isTargetable(dotEntity) then
             local character = dotEntity.Character
-            local headPart = character and character:FindFirstChild("Head")
+            local headPart = character and findBodyPart(character, "Head")
             local anchor = nil
-            if headPart and headPart:IsA("BasePart") then
+            if headPart then
                 anchor = headPart.Position + Vector3.new(0, headPart.Size.Y * 0.5 + 0.65, 0)
             elseif dotEntity.RootPart and dotEntity.RootPart.Parent then
                 anchor = dotEntity.RootPart.Position + Vector3.new(0, 3, 0)
@@ -2104,24 +3110,9 @@ safeBuild("自瞄", function()
             Config.AIM = v == true
         end,
     })
-    section:Toggle({
-        Title = "自动锁定最近敌人",
-        Desc = "开启：按离自己最近自动选敌，并在明显更近时切换；关闭：按屏幕准心最近选敌并保持锁定，不因其他目标更近而自动切换，目标进掩体/失效后才重选（墙后识别开启时仍可锁墙后）",
-        Icon = "target",
-        Value = Config.AUTO_LOCK_NEAREST,
-        Callback = function(v)
-            Config.AUTO_LOCK_NEAREST = v == true
-        end,
-    })
-    section:Slider({
-        Title = "自动锁定距离上限",
-        Desc = "仅“自动锁定最近敌人”模式生效：该模式按离自己最近选敌，不受准心 FOV 圈限制，改用这里的距离上限",
-        IsTooltip = true,
-        Value = { Min = 30, Max = 3000, Default = Config.AUTO_LOCK_RANGE },
-        Step = 10,
-        Callback = function(v)
-            Config.AUTO_LOCK_RANGE = math.clamp(math.floor(tonumber(v) or 600 + 0.5), 30, 3000)
-        end,
+    section:Paragraph({
+        Title = "选敌方式",
+        Desc = "“自动锁定最近敌人”与“自动锁定距离上限”已移到「静默」页；该选敌方式对自瞄与静默瞄准共用。",
     })
     section:Toggle({
         Title = "仅开镜时自瞄",
@@ -2148,6 +3139,15 @@ safeBuild("自瞄", function()
         Value = Config.WALL_RECOGNITION,
         Callback = function(v)
             Config.WALL_RECOGNITION = v == true
+        end,
+    })
+    section:Toggle({
+        Title = "只打露出的部位",
+        Desc = "目标进入掩体时改锁其露出来的部位（头→躯干→四肢）；完全被挡住时该目标不参与锁定。自瞄与静默瞄准共用",
+        Icon = "eye",
+        Value = Config.VISIBLE_PART_AIM,
+        Callback = function(v)
+            Config.VISIBLE_PART_AIM = v == true
         end,
     })
     section:Slider({
@@ -2333,17 +3333,18 @@ safeBuild("自瞄", function()
 end)
 
 -- 功能页
-local FeatureTab = Window:Tab({ Title = "功能", Icon = "zap" })
-safeBuild("功能", function()
-    local section = FeatureTab:Section({
-        Title = "额外功能",
-        Desc = "静默瞄准 / 高跳 / 无冷却闪避",
-        Icon = "zap",
+-- 静默页：静默瞄准及其相关设置全部集中在这里
+local SilentTab = Window:Tab({ Title = "静默", Icon = "crosshair" })
+safeBuild("静默", function()
+    local section = SilentTab:Section({
+        Title = "静默瞄准",
+        Desc = "静默瞄准 / 自动锁定 / 命中部位",
+        Icon = "crosshair",
         Opened = true,
     })
     section:Toggle({
         Title = "静默瞄准",
-        Desc = "只重定向 Shot 方向与 Aim 上报方向，锁定当前目标或静默 FOV 内最近目标；不转动相机",
+        Desc = "重定向本地弹道、Shot 方向与 Aim 上报方向，锁定目标而相机不动；与普通自瞄同一开镜门槛（“仅开镜时自瞄”开启时只在开镜后生效）",
         Icon = "target",
         Value = Config.SILENT_AIM,
         Callback = function(v)
@@ -2361,21 +3362,22 @@ safeBuild("功能", function()
         end,
     })
     section:Toggle({
-        Title = "显示 FOV 圈",
-        Desc = "在屏幕中心画出生效的 FOV 范围：黄色为静默 FOV，青色为自瞄 FOV",
-        Icon = "circle",
-        Value = Config.SHOW_FOV,
+        Title = "自动锁定最近敌人",
+        Desc = "开启：按离自己最近自动选敌，并在明显更近时切换；关闭：按屏幕准心最近选敌并保持锁定，不因其他目标更近而自动切换，目标进掩体/失效后才重选（墙后识别开启时仍可锁墙后）。自瞄与静默瞄准共用",
+        Icon = "target",
+        Value = Config.AUTO_LOCK_NEAREST,
         Callback = function(v)
-            Config.SHOW_FOV = v == true
+            Config.AUTO_LOCK_NEAREST = v == true
         end,
     })
-    section:Toggle({
-        Title = "锁定目标标记",
-        Desc = "在锁定的敌人头顶画一个红色圆点 + 细环，自瞄与静默瞄准共用",
-        Icon = "target",
-        Value = Config.TARGET_DOT,
+    section:Slider({
+        Title = "自动锁定距离上限",
+        Desc = "仅“自动锁定最近敌人”模式生效：该模式按离自己最近选敌，不受准心 FOV 圈限制，改用这里的距离上限",
+        IsTooltip = true,
+        Value = { Min = 30, Max = 3000, Default = Config.AUTO_LOCK_RANGE },
+        Step = 10,
         Callback = function(v)
-            Config.TARGET_DOT = v == true
+            Config.AUTO_LOCK_RANGE = math.clamp(math.floor(tonumber(v) or 600 + 0.5), 30, 3000)
         end,
     })
     section:Slider({
@@ -2387,6 +3389,126 @@ safeBuild("功能", function()
         Callback = function(v)
             Config.HIT_HEAD_CHANCE = math.clamp(math.floor(tonumber(v) or 70 + 0.5), 0, 100)
         end,
+    })
+    section:Toggle({
+        Title = "只打露出的部位",
+        Desc = "目标进入掩体时改锁其露出来的部位（头→躯干→四肢）；完全被挡住时该目标不参与锁定。与自瞄页同一开关",
+        Icon = "eye",
+        Value = Config.VISIBLE_PART_AIM,
+        Callback = function(v)
+            Config.VISIBLE_PART_AIM = v == true
+        end,
+    })
+    local display = SilentTab:Section({
+        Title = "显示",
+        Desc = "FOV 圈与锁定标记",
+        Icon = "eye",
+        Opened = true,
+    })
+    display:Toggle({
+        Title = "显示 FOV 圈",
+        Desc = "在屏幕中心画出生效的 FOV 范围：黄色为静默 FOV，青色为自瞄 FOV，绿色为近战 FOV（不显示数字）",
+        Icon = "circle",
+        Value = Config.SHOW_FOV,
+        Callback = function(v)
+            Config.SHOW_FOV = v == true
+        end,
+    })
+    display:Toggle({
+        Title = "锁定目标标记",
+        Desc = "在锁定的敌人头顶画一个红色圆点 + 细环，自瞄与静默瞄准共用",
+        Icon = "target",
+        Value = Config.TARGET_DOT,
+        Callback = function(v)
+            Config.TARGET_DOT = v == true
+        end,
+    })
+    display:Paragraph({
+        Title = "说明",
+        Desc = "命中部位可以在控制台/inspector 里查：h.getFeatureDebug().hitParts（最近命中部位）、"
+            .. "lastHitPart（最近一次）、headshotMultiplier（当前武器爆头倍率）；墙后识别在「自瞄」页，两边共用。",
+    })
+end)
+
+-- 追踪页：子弹追踪（出膛后把子弹弯向锁定部位）
+local TrackTab = Window:Tab({ Title = "追踪", Icon = "navigation" })
+safeBuild("追踪", function()
+    local section = TrackTab:Section({
+        Title = "子弹追踪",
+        Desc = "出膛后每帧把子弹弯向锁定部位",
+        Icon = "navigation",
+        Opened = true,
+    })
+    section:Toggle({
+        Title = "子弹追踪",
+        Desc = "本地子弹出膛后每帧朝锁定点修正方向；命中仍由游戏自身弹道真实产生，服务端正常接受",
+        Icon = "navigation",
+        Value = Config.TRACKING,
+        Callback = function(v)
+            Config.TRACKING = v == true
+        end,
+    })
+    section:Dropdown({
+        Title = "追踪击中部位",
+        Desc = "追踪瞄准头部还是身体",
+        Icon = "crosshair",
+        Values = { "头部", "身体" },
+        Value = (Config.TRACKING_PART == "Body") and 2 or 1,
+        Callback = function(v)
+            local choice = v
+            if type(choice) == "table" then
+                choice = choice.Title or choice.Value or choice[1]
+            end
+            if type(choice) == "number" then
+                Config.TRACKING_PART = (choice == 2) and "Body" or "Head"
+            else
+                local text = tostring(choice)
+                Config.TRACKING_PART = text:find("身体", 1, true) and "Body" or "Head"
+            end
+        end,
+    })
+    section:Slider({
+        Title = "追踪 FOV",
+        Desc = "追踪选敌的屏幕中心像素半径；品红圆圈即该范围",
+        IsTooltip = true,
+        Value = { Min = 40, Max = 1600, Default = Config.TRACKING_FOV },
+        Step = 10,
+        Callback = function(v)
+            Config.TRACKING_FOV = math.clamp(math.floor(tonumber(v) or 300 + 0.5), 40, 1600)
+        end,
+    })
+    section:Toggle({
+        Title = "自动锁定最近敌人",
+        Desc = "开启：按离自己最近选敌；关闭：按屏幕准心最近选敌，目标进掩体/失效后才重选",
+        Icon = "target",
+        Value = Config.TRACKING_AUTO_LOCK,
+        Callback = function(v)
+            Config.TRACKING_AUTO_LOCK = v == true
+        end,
+    })
+    section:Toggle({
+        Title = "仅开镜时生效",
+        Desc = "关闭后腰射也会追踪",
+        Icon = "crosshair",
+        Value = Config.TRACKING_ADS_ONLY,
+        Callback = function(v)
+            Config.TRACKING_ADS_ONLY = v == true
+        end,
+    })
+    section:Paragraph({
+        Title = "说明",
+        Desc = "追踪只改本地子弹每帧方向，命中判定仍由游戏弹道产生；配合「只打露出的部位」可打掩体露头。"
+            .. "状态查看：h.getFeatureDebug() 的 trackingHook / trackingActive / trackingSteered。",
+    })
+end)
+
+local FeatureTab = Window:Tab({ Title = "功能", Icon = "zap" })
+safeBuild("功能", function()
+    local section = FeatureTab:Section({
+        Title = "额外功能",
+        Desc = "高跳 / 无冷却闪避",
+        Icon = "zap",
+        Opened = true,
     })
     section:Toggle({
         Title = "高跳",
@@ -2416,10 +3538,82 @@ safeBuild("功能", function()
             Config.NO_DASH_COOLDOWN = v == true
         end,
     })
+    local pierceSection = FeatureTab:Section({
+        Title = "子弹穿墙",
+        Desc = "让本地子弹只与角色碰撞",
+        Icon = "shield",
+        Opened = true,
+    })
+    pierceSection:Toggle({
+        Title = "子弹穿墙",
+        Desc = "把本地子弹的碰撞过滤改成只与角色相交：子弹不再被墙挡住，可直接打到墙后的敌人；"
+            .. "命中与伤害仍由游戏弹道上报，服务端正常结算",
+        Icon = "shield",
+        Value = Config.BULLET_PIERCE,
+        Callback = function(v)
+            Config.BULLET_PIERCE = v == true
+        end,
+    })
+
+    local rangeSection = FeatureTab:Section({
+        Title = "敌人范围",
+        Desc = "在存活敌人周围生成受击盒，扩大敌人的受击面积",
+        Icon = "target",
+        Opened = true,
+    })
+    rangeSection:Toggle({
+        Title = "启用敌人范围",
+        Desc = "给每个存活敌人套一个可命中的透明方块：子弹打在方块上也算命中该敌人（死亡/倒地/布娃娃/被处决的目标会自动移除方块）",
+        Icon = "target",
+        Value = Config.ENEMY_RANGE_ON,
+        Callback = function(v)
+            Config.ENEMY_RANGE_ON = v == true
+        end,
+    })
+    rangeSection:Toggle({
+        Title = "受击盒吸附到身体",
+        Desc = "准星落在受击盒范围内时，把这一发子弹改道到盒子里那个敌人的身体部位（这是盒子能造成伤害的唯一方式："
+            .. "服务器只认打在角色模型上的命中，打在盒子上的命中会被拒绝）。所以开启时子弹会偏向敌人，"
+            .. "看着像自瞄；关掉后弹道完全跟随准星，但打在盒子上不掉血。",
+        Icon = "crosshair",
+        Value = Config.ENEMY_RANGE_ASSIST ~= false,
+        Callback = function(v)
+            Config.ENEMY_RANGE_ASSIST = v == true
+        end,
+    })
+    rangeSection:Slider({
+        Title = "受击盒边长（studs）",
+        Desc = "10 ~ 50 可调，方块越大越容易打中",
+        IsTooltip = true,
+        Value = { Min = 10, Max = 50, Default = Config.ENEMY_RANGE },
+        Step = 1,
+        Callback = function(v)
+            Config.ENEMY_RANGE = math.clamp(math.floor(tonumber(v) or 10 + 0.5), 10, 50)
+        end,
+    })
+    rangeSection:Toggle({
+        Title = "显示受击盒",
+        Desc = "在每个敌人周围显示半透明方形体（关闭后方块仍然生效，只是看不见）",
+        Icon = "circle",
+        Value = Config.RANGE_CIRCLE_SHOW,
+        Callback = function(v)
+            Config.RANGE_CIRCLE_SHOW = v == true
+        end,
+    })
+    rangeSection:Slider({
+        Title = "受击盒透明度",
+        Desc = "0 不透明 ~ 1 完全透明",
+        IsTooltip = true,
+        Value = { Min = 0, Max = 1, Default = Config.RANGE_CIRCLE_TRANSPARENCY },
+        Step = 0.05,
+        Callback = function(v)
+            Config.RANGE_CIRCLE_TRANSPARENCY = math.clamp(tonumber(v) or 0.55, 0, 1)
+        end,
+    })
+
     section:Paragraph({
         Title = "说明",
-        Desc = "静默瞄准会同时伪造 Aim 上报方向以满足服务端校验；命中部位按概率随机（头/身体）。"
-            .. "无限子弹已移除：服务端权威校验弹药，本地绕过会导致射击被拒绝（无伤害）。",
+        Desc = "无限子弹已移除：服务端权威校验弹药，本地绕过会导致射击被拒绝（无伤害）。",
     })
 end)
 
@@ -2474,6 +3668,7 @@ destroy = function()
     saveConfig()
     pcall(cleanupFeatureRuntime)
     pcall(cleanupHitMonitor)
+    pcall(cleanupHitReportFix)
     pcall(function()
         RunService:UnbindFromRenderStep("LegionesHelperRender")
     end)
@@ -2499,10 +3694,15 @@ destroy = function()
         pcall(function() targetRing:Destroy() end)
         targetRing = nil
     end
+    if trackCircle then
+        pcall(function() trackCircle:Destroy() end)
+        trackCircle = nil
+    end
     if centerDot then
         pcall(function() centerDot:Destroy() end)
         centerDot = nil
     end
+    pcall(destroyEnemyRangeBoxes)
     if Window then
         pcall(function() Window:Destroy() end)
         Window = nil
