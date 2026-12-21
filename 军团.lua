@@ -130,7 +130,6 @@ local DEFAULT_CONFIG = {
     HEAD_RANGE_SHOW = true,
     HEAD_RANGE_TRANSPARENCY = 0.55,
     IGNORE_ALLY_HITBOX = true, -- 无视队友碰撞箱：本地子弹不再被队友角色挡住
-    BULLET_PIERCE = false,     -- 子弹穿墙：本地子弹射线只认敌人角色（忽略地形/建筑/队友），命中仍由服务端判定
     AUTO_HOME_ON = true,       -- 低血自动回家：血量低于阈值时自动传送回己方出生点
     AUTO_HOME_PERCENT = 12,     -- 触发血量百分比（1~50）
     AUTO_HOME_INCLUDE_ARMOUR = true, -- 百分比按「护甲+生命」总量算（本作伤害先打护甲，只算生命会永远不触发）
@@ -141,7 +140,6 @@ local DEFAULT_CONFIG = {
     SPEED_MULT = 2.5,          -- 加速倍数（1~6）
     FLY_ON = false,            -- 飞天：自己接管位移，WASD 平移、空格上升、Ctrl 下降
     FLY_SPEED = 60,            -- 飞行速度（studs/s，10~300）
-    NOCLIP_ON = false,         -- 角色穿墙：走路时忽略墙体阻挡（仍踩地面）
 }
 
 local Config = {}
@@ -170,9 +168,8 @@ local function loadSavedConfig()
         "TRACKING_WALL_CHECK", "TRACKING_EXPOSED_ONLY",
         "ENEMY_RANGE_ON", "ENEMY_RANGE_ASSIST", "RANGE_CIRCLE_SHOW",
         "HEAD_RANGE_ON", "HEAD_RANGE_ASSIST", "HEAD_RANGE_SHOW", "IGNORE_ALLY_HITBOX",
-        "BULLET_PIERCE",
         "AUTO_HOME_ON", "AUTO_HOME_INCLUDE_ARMOUR",
-        "SPEED_ON", "FLY_ON", "NOCLIP_ON",
+        "SPEED_ON", "FLY_ON",
     }
     for _, key in ipairs(boolKeys) do
         if type(data[key]) == "boolean" then
@@ -269,11 +266,10 @@ local function configSignature()
         tostring(Config.HEAD_RANGE_ASSIST), tostring(Config.HEAD_RANGE_SHOW),
         tostring(Config.HEAD_RANGE_TRANSPARENCY),
         tostring(Config.IGNORE_ALLY_HITBOX),
-        tostring(Config.BULLET_PIERCE),
         tostring(Config.HOME_KEY), tostring(Config.HOME_HOLD), tostring(Config.TP_KEY),
         tostring(Config.AUTO_HOME_ON), tostring(Config.AUTO_HOME_PERCENT), tostring(Config.AUTO_HOME_INCLUDE_ARMOUR),
         tostring(Config.SPEED_ON), tostring(Config.SPEED_MULT),
-        tostring(Config.FLY_ON), tostring(Config.FLY_SPEED), tostring(Config.NOCLIP_ON),
+        tostring(Config.FLY_ON), tostring(Config.FLY_SPEED),
     }, "|")
 end
 
@@ -2186,7 +2182,6 @@ local shotFilterRuntime = {
     last = nil,
     lastError = nil,
     appliedAlly = false,
-    appliedPierce = false,
 }
 
 local function captureShotFilterBase(params, shooter)
@@ -2222,23 +2217,6 @@ end
 local function applyShotFilter(params, shooter)
     if typeof(params) ~= "RaycastParams" then return false end
     local snap = captureShotFilterBase(params, shooter)
-    -- 子弹穿墙：把过滤改成「只认敌人角色」。queryParams 返回的同一个 RaycastParams
-    -- 同时被两条路径使用 —— hitscan（SniperRifle / AntiMaterialRifle 在 Predict 里
-    -- 直接 workspace:Raycast）和投射物（shot.Params 在 updateShot 每帧 Raycast）——
-    -- 所以在这一层把过滤换成 Include 敌人，两条路径都穿墙；队友/地形自然被忽略。
-    if Config.BULLET_PIERCE == true then
-        refreshTrackingCharacters()
-        local enemies = trackingRuntime.characters or {}
-        if #enemies > 0 then
-            params.FilterType = Enum.RaycastFilterType.Include
-            params.FilterDescendantsInstances = table.clone(enemies)
-            shotFilterRuntime.appliedPierce = true
-            shotFilterRuntime.appliedAlly = false
-            shotFilterRuntime.last = { pierce = true, ally = false, count = #enemies }
-            return true
-        end
-    end
-    shotFilterRuntime.appliedPierce = false
     local ignoreAlly = Config.IGNORE_ALLY_HITBOX == true
     if not ignoreAlly then
         params.FilterType = snap.filterType
@@ -3136,8 +3114,6 @@ local function getFeatureDebug()
         hookCount = trackingRuntime.hookCount or 0,
         shotProbe = trackingRuntime.shotProbe or "",
         ignoreAllyHitbox = Config.IGNORE_ALLY_HITBOX == true,
-        bulletPierce = Config.BULLET_PIERCE == true,
-        shotFilterAppliedPierce = shotFilterRuntime.appliedPierce,
         hitFixDropped = hitFixRuntime.dropped or 0,
         hitFixCount = hitFixRuntime.count or 0,
         hitFixLast = hitFixRuntime.last,
@@ -3153,11 +3129,12 @@ local function getFeatureDebug()
         speedApplied = moveRuntime.speedApplied or 0,
         speedCalls = moveRuntime.speedCalls or 0,
         speedLastBase = moveRuntime.lastBaseSpeed,
-        noclipOn = Config.NOCLIP_ON == true,
-        noclipSkips = moveRuntime.noclipSkips or 0,
         flyOn = Config.FLY_ON == true,
         flyTicks = moveRuntime.flyTicks or 0,
         flySpeed = Config.FLY_SPEED,
+        flyFComp = moveRuntime.flyFComp,
+        flySComp = moveRuntime.flySComp,
+        flyLookY = moveRuntime.flyLookY,
         moveHook = moveRuntime.hook,
         moveHookCount = moveRuntime.hookCount or 0,
         moveLastError = moveRuntime.lastError,
@@ -3900,7 +3877,6 @@ moveRuntime.lib = (function()
     moveRuntime.speedCalls = 0
     moveRuntime.speedApplied = 0
     moveRuntime.lastBaseSpeed = nil
-    moveRuntime.noclipSkips = 0
     moveRuntime.flyActive = false
     moveRuntime.flyPos = nil
     moveRuntime.flyTicks = 0
@@ -3990,34 +3966,6 @@ moveRuntime.lib = (function()
             end
         end
 
-        hookMethod("_FindDriveStep", function(cloned)
-            return function(self, ...)
-                if Config.NOCLIP_ON == true and isLocalLocomotion(self) then
-                    moveRuntime.noclipSkips = moveRuntime.noclipSkips + 1
-                    return nil
-                end
-                return cloned(self, ...)
-            end
-        end)
-
-        hookMethod("_LimitDriveVelocity", function(cloned)
-            return function(self, velocity, dt, grounded, ...)
-                if Config.NOCLIP_ON == true and isLocalLocomotion(self)
-                    and typeof(velocity) == "Vector3" then
-                    local root = self.RootPart
-                    if root then
-                        local vy = root.AssemblyLinearVelocity.Y
-                        pcall(function()
-                            root.AssemblyLinearVelocity = Vector3.new(velocity.X, vy, velocity.Z)
-                        end)
-                    end
-                    moveRuntime.noclipSkips = moveRuntime.noclipSkips + 1
-                    return velocity
-                end
-                return cloned(self, velocity, dt, grounded, ...)
-            end
-        end)
-
         if installed == 0 then
             moveRuntime.lastError = moveRuntime.lastError or "noFunctions"
             return false
@@ -4065,39 +4013,50 @@ moveRuntime.lib = (function()
         if right.Magnitude > 0.001 then right = right.Unit else right = Vector3.new(1, 0, 0) end
 
         local dir = Vector3.zero
-        local okKeys, keys = pcall(function()
-            return {
-                w = UserInputService:IsKeyDown(Enum.KeyCode.W),
-                s = UserInputService:IsKeyDown(Enum.KeyCode.S),
-                a = UserInputService:IsKeyDown(Enum.KeyCode.A),
-                d = UserInputService:IsKeyDown(Enum.KeyCode.D),
-                up = UserInputService:IsKeyDown(Enum.KeyCode.Space),
-                down = UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) or UserInputService:IsKeyDown(Enum.KeyCode.ButtonL2),
-            }
-        end)
-        if okKeys and type(keys) == "table" then
-            -- 水平移动完全跟随移动键（相对相机水平朝向）
-            if keys.w then dir = dir + fwd end
-            if keys.s then dir = dir - fwd end
-            if keys.a then dir = dir - right end
-            if keys.d then dir = dir + right end
-        end
-        local okPad, pad = pcall(function()
-            return UserInputService:GetGamepadState(Enum.UserInputType.Gamepad1)
-        end)
-        if okPad and type(pad) == "table" then
-            for _, state in ipairs(pad) do
-                if state.KeyCode == Enum.KeyCode.Thumbstick1 and state.Position then
-                    -- 本作摇杆上报的 X/Y 与常规相反：左推为 +X、前推为 +Y，这里取反修正
-                    dir = dir + right * (-state.Position.X) + fwd * state.Position.Y
-                end
+        -- 输入源改用游戏自己算出的移动方向 loco.MoveDirection（世界坐标、已按相机换算），
+        -- 这样手柄摇杆和 WASD 的左右前后不再需要猜符号，和平时走路完全一致。
+        local locoRef = localEntity.Locomotion
+        local inputVec = Vector3.zero
+        if locoRef then
+            local md = locoRef.MoveDirection
+            if typeof(md) == "Vector3" and md.Magnitude > 0.1 then
+                inputVec = Vector3.new(md.X, 0, md.Z)
+                if inputVec.Magnitude > 0.01 then inputVec = inputVec.Unit end
             end
         end
-        -- 升降与视角绑定：抬头上升、低头下降（死区避免平视时漂移）；Space/Ctrl 仍可额外升降
-        local pitch = math.clamp(cf.LookVector.Y, -1, 1)
-        if math.abs(pitch) > 0.12 then
-            dir = dir + Vector3.new(0, pitch, 0)
+        local fComp = inputVec:Dot(fwd)
+        local sComp = inputVec:Dot(right)
+        local okKeys, keys = pcall(function()
+            return {
+                up = UserInputService:IsKeyDown(Enum.KeyCode.Space)
+                    or UserInputService:IsKeyDown(Enum.KeyCode.ButtonA),
+                down = UserInputService:IsKeyDown(Enum.KeyCode.LeftControl)
+                    or UserInputService:IsKeyDown(Enum.KeyCode.ButtonL2),
+            }
+        end)
+        -- 没有拿到游戏输入（MoveDirection 为空）时用 WASD 兜底
+        if fComp == 0 and sComp == 0 then
+            local okK, kk = pcall(function()
+                return {
+                    w = UserInputService:IsKeyDown(Enum.KeyCode.W),
+                    s = UserInputService:IsKeyDown(Enum.KeyCode.S),
+                    a = UserInputService:IsKeyDown(Enum.KeyCode.A),
+                    d = UserInputService:IsKeyDown(Enum.KeyCode.D),
+                }
+            end)
+            if okK and type(kk) == "table" then
+                if kk.w then fComp = 1 elseif kk.s then fComp = -1 end
+                if kk.d then sComp = 1 elseif kk.a then sComp = -1 end
+            end
         end
+        -- 前后沿视线飞（含俯仰）：前进沿 LookVector、后退沿 -LookVector，
+        -- 所以低头后退＝上升、低头前进＝下降；纯横移只有水平分量；无输入即悬停。
+        local look3 = cf.LookVector
+        if look3.Magnitude < 0.001 then look3 = Vector3.new(0, 0, -1) end
+        dir = look3.Unit * fComp + right * sComp
+        moveRuntime.flyFComp = fComp
+        moveRuntime.flySComp = sComp
+        moveRuntime.flyLookY = look3.Y
         if okKeys and type(keys) == "table" then
             if keys.up then dir = dir + Vector3.new(0, 1, 0) end
             if keys.down then dir = dir - Vector3.new(0, 1, 0) end
@@ -4105,7 +4064,11 @@ moveRuntime.lib = (function()
 
         local speed = tonumber(Config.FLY_SPEED) or 60
         if dir.Magnitude > 0.001 then
-            moveRuntime.flyPos = moveRuntime.flyPos + dir.Unit * speed * math.clamp(dt, 0, 0.1)
+            local unit = dir.Unit
+            moveRuntime.flyDirY = unit.Y
+            moveRuntime.flyPos = moveRuntime.flyPos + unit * speed * math.clamp(dt, 0, 0.1)
+        else
+            moveRuntime.flyDirY = 0
         end
 
         local loco = localEntity.Locomotion
@@ -4725,17 +4688,6 @@ safeBuild("功能", function()
         Opened = true,
     })
     pierceSection:Toggle({
-        Title = "子弹穿墙",
-        Desc = "把本地子弹射线的过滤换成「只认敌人角色」：地形、建筑、掩体、队友一律不拦子弹，"
-            .. "子弹直接打到墙后的敌人（hitscan 狙击枪和投射物武器都生效）。"
-            .. "命中提示与伤害仍由服务端复核，穿墙打中但被服务端拒收时不会掉血。",
-        Icon = "wall",
-        Value = Config.BULLET_PIERCE == true,
-        Callback = function(v)
-            Config.BULLET_PIERCE = v == true
-        end,
-    })
-    pierceSection:Toggle({
         Title = "无视队友碰撞箱",
         Desc = "把队友角色从本地子弹的碰撞过滤里排除：队友不再挡住你的子弹（只影响本地子弹射线，不改服务器和其他玩家）",
         Icon = "users",
@@ -4956,7 +4908,7 @@ safeBuild("功能", function()
     })
     moveSection:Toggle({
         Title = "飞天",
-        Desc = "接管位移：WASD / 左摇杆平移，升降与视角绑定（抬头上升、低头下降），空格/Ctrl 可额外升降；关闭后立刻恢复游戏自身移动",
+        Desc = "接管位移：前后沿视线飞（抬头前进＝上升、低头后退＝上升），左右只水平平移，摇杆回正即悬停，空格/Ctrl 可额外升降",
         Icon = "wind",
         Value = Config.FLY_ON == true,
         Callback = function(v)
@@ -4974,15 +4926,6 @@ safeBuild("功能", function()
             Config.FLY_SPEED = math.clamp(math.floor((tonumber(v) or 60) + 0.5), 10, 300)
         end,
     })
-    moveSection:Toggle({
-        Title = "角色穿墙",
-        Desc = "行走时忽略墙体阻挡（仍然踩地面、可正常上楼），关闭后立刻恢复碰撞",
-        Icon = "wall",
-        Value = Config.NOCLIP_ON == true,
-        Callback = function(v)
-            Config.NOCLIP_ON = v == true
-        end,
-    })
     moveSection:Button({
         Title = "移动组件状态",
         Desc = "查看本地移动组件 hook 是否装上（调试用）",
@@ -4992,7 +4935,7 @@ safeBuild("功能", function()
             notify(
                 ok and "移动 hook 已就绪" or "移动 hook 未装上",
                 "hook=" .. tostring(moveRuntime.hookCount) .. " err=" .. tostring(moveRuntime.lastError)
-                    .. " speedCalls=" .. tostring(moveRuntime.speedCalls) .. " noclipSkips=" .. tostring(moveRuntime.noclipSkips),
+                    .. " speedCalls=" .. tostring(moveRuntime.speedCalls),
                 "navigation",
                 4
             )
