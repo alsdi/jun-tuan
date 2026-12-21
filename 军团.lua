@@ -101,6 +101,7 @@ local DEFAULT_CONFIG = {
     MELEE_RANGE = 300,     -- 近战未开镜索敌最大距离（studs）
     MELEE_LOCK_STRENGTH = 0.85, -- 近战未开镜锁定强度（独立于枪械锁定强度）
     MELEE_SELECT_NEAREST = false, -- 近战选敌：false=准心最近；true=离自己最近
+    MELEE_AIM_ATTACK_ONLY = true, -- 近战自瞄仅在攻击（挥砍）时才锁定，平时不锁人
     PREDICT_AIM = true,    -- 预测瞄准：枪械/近战开镜时按子弹速度/重力计算提前量
     LOCK_STRENGTH = 0.5,   -- 锁定强度：1 完全锁定；越低越容易被手动转视角带偏，停手后自动拉回；0 不自动修正
     SILENT_AIM = false,    -- 静默瞄准：重定向 Shot 方向与 WeaponAim 上报方向，相机不跟随
@@ -114,26 +115,33 @@ local DEFAULT_CONFIG = {
     TRACKING = false,      -- 子弹追踪：出膛后每帧把本地子弹方向弯向锁定目标
     TRACKING_PART = "Head",-- 子弹追踪的击中部位：Head / Body
     TRACKING_FOV = 300,    -- 子弹追踪的屏幕像素半径
-    TRACKING_AUTO_LOCK = false, -- 子弹追踪选敌：true=离自己最近；false=离准心最近（目标进掩体后重选）
+    TRACKING_AUTO_LOCK = false, -- 子弹追踪选敌：true=每帧按离自己最近重选；false=一次开镜锁定当时最近的目标，只有它进掩体/死亡/出 FOV 才换人
     TRACKING_ADS_ONLY = true,   -- 子弹追踪仅在开镜时生效
-    BULLET_PIERCE = false, -- 子弹穿墙：本地子弹只与角色碰撞，可穿墙命中
+    TRACKING_WALL_CHECK = true, -- 子弹追踪墙后检测：只追踪有视线的目标；关掉后墙后的敌人也会被追踪
+    TRACKING_EXPOSED_ONLY = false, -- 子弹追踪只打露出部位：目标进掩体时锁露出的部位，完全被挡住就不追踪
     ENEMY_RANGE_ON = false,-- 敌人范围：在存活敌人周围生成受击盒，扩大受击面积
     ENEMY_RANGE = 10,      -- 敌人受击盒边长（studs，10~50 可调）
     ENEMY_RANGE_ASSIST = true, -- 受击盒吸附：准星落在盒内时把子弹改道到身体（盒子本身不拦子弹）
     RANGE_CIRCLE_SHOW = true,       -- 显示敌人受击盒（半透明方形体）
     RANGE_CIRCLE_TRANSPARENCY = 0.55, -- 敌人受击盒透明度（0 不透明 ~ 1 完全透明）
     HEAD_RANGE_ON = false, -- 头部范围：单独扩大敌人的头部受击面积（独立于敌人范围）
-    HEAD_RANGE = 4,        -- 头部受击盒边长（studs，1.5~12 可调）
+    HEAD_RANGE = 4,        -- 头部受击盒边长（studs，1.5~50 可调）
     HEAD_RANGE_ASSIST = true, -- 头部受击盒吸附：准星落在头部盒内时把子弹改道到真实头部
     HEAD_RANGE_SHOW = true,
     HEAD_RANGE_TRANSPARENCY = 0.55,
     IGNORE_ALLY_HITBOX = true, -- 无视队友碰撞箱：本地子弹不再被队友角色挡住
-    WEAPON_SPEED_ON = false,   -- 武器射速加速：缩短本地射速间隔（客户端）
-    WEAPON_FIRE_RATE_MULT = 1.5, -- 射速倍数（1~4），实际间隔 = 原间隔 / 倍数
-    CHARGE_SPEED_ON = false,   -- 蓄力加速：缩短蓄力类武器的蓄力时间
-    CHARGE_SPEED_MULT = 0.5,   -- 蓄力时间倍率（0.1~1），越小越快
-    MELEE_SPEED_ON = false,    -- 近战攻速加速：加快近战攻击动画（前摇/后摇）
-    MELEE_SPEED_MULT = 1.5,    -- 近战动画速度倍数（1~3）
+    BULLET_PIERCE = false,     -- 子弹穿墙：本地子弹射线只认敌人角色（忽略地形/建筑/队友），命中仍由服务端判定
+    AUTO_HOME_ON = true,       -- 低血自动回家：血量低于阈值时自动传送回己方出生点
+    AUTO_HOME_PERCENT = 12,     -- 触发血量百分比（1~50）
+    AUTO_HOME_INCLUDE_ARMOUR = true, -- 百分比按「护甲+生命」总量算（本作伤害先打护甲，只算生命会永远不触发）
+    HOME_KEY = "ButtonR3",     -- 手动回家按键（长按触发，可自定义）
+    HOME_HOLD = 0.3,            -- 手动回家长按时长（秒，0.1~2）
+    TP_KEY = "ButtonR3",       -- 普通传送按键（轻按传送到准心瞄准点，可自定义）
+    SPEED_ON = false,          -- 角色加速：放大本地移动速度
+    SPEED_MULT = 2.5,          -- 加速倍数（1~6）
+    FLY_ON = false,            -- 飞天：自己接管位移，WASD 平移、空格上升、Ctrl 下降
+    FLY_SPEED = 60,            -- 飞行速度（studs/s，10~300）
+    NOCLIP_ON = false,         -- 角色穿墙：走路时忽略墙体阻挡（仍踩地面）
 }
 
 local Config = {}
@@ -157,17 +165,22 @@ local function loadSavedConfig()
         "SHOW_BOX", "SHOW_HIGHLIGHT", "SHOW_NAME_DISTANCE",
         "AIM_IGNORE_ALLY", "AUTO_LOCK_NEAREST", "WALL_RECOGNITION", "AIM_ADS_ONLY", "PREDICT_AIM",
         "SILENT_AIM", "HIGH_JUMP", "NO_DASH_COOLDOWN", "SHOW_FOV", "TARGET_DOT",
-        "MELEE_AIM", "MELEE_SELECT_NEAREST",
+        "MELEE_AIM", "MELEE_SELECT_NEAREST", "MELEE_AIM_ATTACK_ONLY",
         "VISIBLE_PART_AIM", "TRACKING", "TRACKING_AUTO_LOCK", "TRACKING_ADS_ONLY",
-        "BULLET_PIERCE", "ENEMY_RANGE_ON", "ENEMY_RANGE_ASSIST", "RANGE_CIRCLE_SHOW",
+        "TRACKING_WALL_CHECK", "TRACKING_EXPOSED_ONLY",
+        "ENEMY_RANGE_ON", "ENEMY_RANGE_ASSIST", "RANGE_CIRCLE_SHOW",
         "HEAD_RANGE_ON", "HEAD_RANGE_ASSIST", "HEAD_RANGE_SHOW", "IGNORE_ALLY_HITBOX",
-        "WEAPON_SPEED_ON", "CHARGE_SPEED_ON", "MELEE_SPEED_ON",
+        "BULLET_PIERCE",
+        "AUTO_HOME_ON", "AUTO_HOME_INCLUDE_ARMOUR",
+        "SPEED_ON", "FLY_ON", "NOCLIP_ON",
     }
     for _, key in ipairs(boolKeys) do
         if type(data[key]) == "boolean" then
             Config[key] = data[key]
         end
     end
+    if type(data.HOME_KEY) == "string" and data.HOME_KEY ~= "" then Config.HOME_KEY = data.HOME_KEY end
+    if type(data.TP_KEY) == "string" and data.TP_KEY ~= "" then Config.TP_KEY = data.TP_KEY end
     if data.AIM_PART == "Head" or data.AIM_PART == "Body" then
         Config.AIM_PART = data.AIM_PART
     end
@@ -198,11 +211,12 @@ local function loadSavedConfig()
     applyNumber("TRACKING_FOV", 40, 1600, true)
     applyNumber("ENEMY_RANGE", 10, 50, true)
     applyNumber("RANGE_CIRCLE_TRANSPARENCY", 0, 1, false)
-    applyNumber("HEAD_RANGE", 1.5, 12, false)
+    applyNumber("HEAD_RANGE", 1.5, 50, false)
     applyNumber("HEAD_RANGE_TRANSPARENCY", 0, 1, false)
-    applyNumber("WEAPON_FIRE_RATE_MULT", 1, 4, false)
-    applyNumber("CHARGE_SPEED_MULT", 0.1, 1, false)
-    applyNumber("MELEE_SPEED_MULT", 1, 3, false)
+    applyNumber("AUTO_HOME_PERCENT", 1, 50, true)
+    applyNumber("HOME_HOLD", 0.1, 2, false)
+    applyNumber("SPEED_MULT", 1, 6, false)
+    applyNumber("FLY_SPEED", 10, 300, true)
     return true
 end
 
@@ -236,7 +250,7 @@ local function configSignature()
         tostring(Config.SHOW_HP), tostring(Config.SHOW_LINE), tostring(Config.AIM_IGNORE_ALLY),
         tostring(Config.AUTO_LOCK_NEAREST), tostring(Config.AUTO_LOCK_RANGE), tostring(Config.AIM_PART), tostring(Config.FOV), tostring(Config.AIM_SMOOTH),
         tostring(Config.WALL_RECOGNITION), tostring(Config.AIM_ADS_ONLY),
-        tostring(Config.MELEE_AIM), tostring(Config.MELEE_AIM_PART),
+        tostring(Config.MELEE_AIM), tostring(Config.MELEE_AIM_PART), tostring(Config.MELEE_AIM_ATTACK_ONLY),
         tostring(Config.MELEE_SMOOTH), tostring(Config.MELEE_FOV),
         tostring(Config.MELEE_RANGE), tostring(Config.MELEE_LOCK_STRENGTH),
         tostring(Config.MELEE_SELECT_NEAREST), tostring(Config.PREDICT_AIM),
@@ -247,16 +261,19 @@ local function configSignature()
         tostring(Config.NO_DASH_COOLDOWN), tostring(Config.SHOW_FOV), tostring(Config.TARGET_DOT),
         tostring(Config.VISIBLE_PART_AIM), tostring(Config.TRACKING), tostring(Config.TRACKING_PART),
         tostring(Config.TRACKING_FOV), tostring(Config.TRACKING_AUTO_LOCK), tostring(Config.TRACKING_ADS_ONLY),
-        tostring(Config.BULLET_PIERCE), tostring(Config.ENEMY_RANGE_ON), tostring(Config.ENEMY_RANGE),
+        tostring(Config.TRACKING_WALL_CHECK), tostring(Config.TRACKING_EXPOSED_ONLY),
+        tostring(Config.ENEMY_RANGE_ON), tostring(Config.ENEMY_RANGE),
         tostring(Config.ENEMY_RANGE_ASSIST),
         tostring(Config.RANGE_CIRCLE_SHOW), tostring(Config.RANGE_CIRCLE_TRANSPARENCY),
         tostring(Config.HEAD_RANGE_ON), tostring(Config.HEAD_RANGE),
         tostring(Config.HEAD_RANGE_ASSIST), tostring(Config.HEAD_RANGE_SHOW),
         tostring(Config.HEAD_RANGE_TRANSPARENCY),
         tostring(Config.IGNORE_ALLY_HITBOX),
-        tostring(Config.WEAPON_SPEED_ON), tostring(Config.WEAPON_FIRE_RATE_MULT),
-        tostring(Config.CHARGE_SPEED_ON), tostring(Config.CHARGE_SPEED_MULT),
-        tostring(Config.MELEE_SPEED_ON), tostring(Config.MELEE_SPEED_MULT),
+        tostring(Config.BULLET_PIERCE),
+        tostring(Config.HOME_KEY), tostring(Config.HOME_HOLD), tostring(Config.TP_KEY),
+        tostring(Config.AUTO_HOME_ON), tostring(Config.AUTO_HOME_PERCENT), tostring(Config.AUTO_HOME_INCLUDE_ARMOUR),
+        tostring(Config.SPEED_ON), tostring(Config.SPEED_MULT),
+        tostring(Config.FLY_ON), tostring(Config.FLY_SPEED), tostring(Config.NOCLIP_ON),
     }, "|")
 end
 
@@ -293,6 +310,12 @@ local function isTargetable(entity)
     if getState(entity, "Downed") or getState(entity, "Ragdoll") or getState(entity, "BeingExecuted") then
         return false
     end
+    -- States 集合不一定包含处决类状态，直接读 Replica 属性兜底：
+    -- 被处决 / 正在处决别人 / 已被处决 / 被扛走 的目标一律不锁。
+    if getProp(entity, "BeingExecuted") == true then return false end
+    if getProp(entity, "Executing") == true then return false end
+    if getProp(entity, "Executed") == true then return false end
+    if getProp(entity, "Carried") == true then return false end
     return true
 end
 
@@ -957,7 +980,7 @@ local function updateHeadRange(localEntity)
         end
         return
     end
-    local size = math.clamp(tonumber(Config.HEAD_RANGE) or 4, 1.5, 12)
+    local size = math.clamp(tonumber(Config.HEAD_RANGE) or 4, 1.5, 50)
     local alpha = math.clamp(tonumber(Config.HEAD_RANGE_TRANSPARENCY) or 0.55, 0, 1)
     local show = Config.HEAD_RANGE_SHOW ~= false
     local localTeam = localEntity and teamOf(LocalPlayer.UserId) or nil
@@ -1021,6 +1044,258 @@ local function updateHeadRange(localEntity)
         end
     end
     headRangeRuntime.count = count
+end
+
+-- 低血自动回家：血量百分比低于阈值时把角色本体直接落回「己方」出生点。
+-- 一次生命只生效一次：换角色（新生命）才重置。
+-- 落点优先级：① 本次生命开局记录下来的出生位置（就是自己出生处，最可靠）
+--              ② LocalPlayer.RespawnLocation（引擎真实重生点，且 Team 与本队一致）
+--              ③ 地图里 Team 属性与本队一致的出生点 Part（Citadel 在 ...Gameplay.Spawns 下）
+local homeRuntime = {
+    spawn = nil,
+    at = 0,
+    lastTeleportAt = 0,
+    count = 0,
+    checks = 0,
+    minPercent = nil,
+    lastPercent = nil,
+    lastReason = nil,
+    lastError = nil,
+    character = nil,
+    lifeStartAt = 0,
+    lifeSpawnPos = nil,
+    usedThisLife = false,
+    life = 0,
+}
+
+local function findHomeSpawn()
+    local team = teamOf(LocalPlayer.UserId)
+    local respawn = LocalPlayer.RespawnLocation
+    if respawn and respawn:IsA("BasePart") then
+        local okAttr, tag = pcall(function() return respawn:GetAttribute("Team") end)
+        if not okAttr or tag == nil or team == nil or tag == team then
+            return respawn
+        end
+    end
+    if team == nil then return nil end
+    local found = nil
+    local function scan(inst, depth)
+        if found or depth > 6 or not inst then return end
+        for _, child in ipairs(inst:GetChildren()) do
+            if child:IsA("BasePart") then
+                local okAttr, tag = pcall(function() return child:GetAttribute("Team") end)
+                if okAttr and tag == team then found = child return end
+            end
+            scan(child, depth + 1)
+            if found then return end
+        end
+    end
+    pcall(scan, workspace, 0)
+    return found
+end
+
+-- 回家落点：优先用地图里查到的己方出生点 Part，其次用本次生命开局记录到的位置。
+-- 换到新地图（如 TheHaul）后出生点只是一堆 Attachment，查不到 Part，就靠开局位置兜底。
+local function homeAnchorPosition()
+    if homeRuntime.spawn and homeRuntime.spawn.Parent then return homeRuntime.spawn.Position end
+    if homeRuntime.lifeSpawnPos then return homeRuntime.lifeSpawnPos end
+    return nil
+end
+
+local function updateAutoHome(localEntity)
+    local character = localEntity and localEntity.Character or nil
+    if homeRuntime.character ~= character then
+        -- 新生命：清掉「本命已用」，重新记录出生点
+        homeRuntime.character = character
+        homeRuntime.usedThisLife = false
+        homeRuntime.life = (homeRuntime.life or 0) + 1
+        homeRuntime.lifeStartAt = os.clock()
+        homeRuntime.lifeSpawnPos = nil
+        homeRuntime.spawn = nil
+        homeRuntime.at = 0
+        homeRuntime.lastError = nil
+    end
+    if not localEntity or not isAlive(localEntity) then homeRuntime.lastReason = "notAlive" return end
+    local root = localEntity.RootPart
+    if not root or not root.Parent then homeRuntime.lastError = "noRoot" return end
+    local health = tonumber(getProp(localEntity, "Health"))
+    local maxHealth = tonumber(getProp(localEntity, "MaxHealth")) or 1000
+    if not health or maxHealth <= 0 then homeRuntime.lastReason = "noHealth" return end
+    -- 这个游戏伤害先打护甲（Armour，最大 1200 左右），生命(Health)在护甲清零后才开始掉，
+    -- 所以默认按「护甲+生命」的总量算百分比，否则玩家看到自己快死了、Health 却还是满的，
+    -- 阈值永远不会触发（这正是「没有效果」的原因）。
+    local armour = tonumber(getProp(localEntity, "Armour")) or 0
+    local maxArmour = tonumber(getProp(localEntity, "MAX_ARMOUR")) or 0
+    local includeArmour = Config.AUTO_HOME_INCLUDE_ARMOUR ~= false and maxArmour > 0
+    local hpPercent = (health / maxHealth) * 100
+    if includeArmour then
+        hpPercent = ((health + armour) / (maxHealth + maxArmour)) * 100
+    end
+    homeRuntime.useArmour = includeArmour
+    local now = os.clock()
+    homeRuntime.checks = (homeRuntime.checks or 0) + 1
+    homeRuntime.lastPercent = hpPercent
+    if not homeRuntime.minPercent or hpPercent < homeRuntime.minPercent then homeRuntime.minPercent = hpPercent end
+    -- 新的生命刚开始的 3 秒内记下出生位置作为回家落点（不再要求满血：
+    -- 这个游戏护甲先被打，满血条件在被打过之后就永远不成立）。
+    if not homeRuntime.lifeSpawnPos and (now - (homeRuntime.lifeStartAt or 0)) <= 3 then
+        homeRuntime.lifeSpawnPos = root.Position
+    end
+    if Config.AUTO_HOME_ON ~= true then homeRuntime.lastReason = "off" return end
+    if homeRuntime.usedThisLife then homeRuntime.lastReason = "usedThisLife" return end
+    local percent = math.clamp(tonumber(Config.AUTO_HOME_PERCENT) or 12, 1, 100)
+    if hpPercent >= percent then homeRuntime.lastReason = "safe" return end
+    -- 只跳过真正死亡；倒地(Downed)时也照常撤离，否则低血被击倒之后永远不会触发。
+    if getProp(localEntity, "Dead") == true then homeRuntime.lastReason = "dead" return end
+    if now - (homeRuntime.lastTeleportAt or 0) < 1 then homeRuntime.lastReason = "cooldown" return end
+    local anchor = homeAnchorPosition()
+    if not anchor then
+        if not (homeRuntime.spawn and homeRuntime.spawn.Parent) or now - homeRuntime.at > 30 then
+            homeRuntime.spawn = findHomeSpawn()
+            homeRuntime.at = now
+        end
+        anchor = homeAnchorPosition()
+    end
+    if not anchor then
+        homeRuntime.lastReason = "noSpawn"
+        homeRuntime.lastError = "noSpawn"
+        return
+    end
+    local target = anchor + Vector3.new(0, 3, 0)
+    local ok, err = pcall(function()
+        root.CFrame = CFrame.new(target)
+        root.AssemblyLinearVelocity = Vector3.zero
+    end)
+    if ok then
+        homeRuntime.lastTeleportAt = now
+        homeRuntime.count = homeRuntime.count + 1
+        homeRuntime.usedThisLife = true
+        homeRuntime.lastReason = "teleported"
+        homeRuntime.lastError = nil
+        homeRuntime.lastPercent = hpPercent
+    else
+        homeRuntime.lastReason = "failed"
+        homeRuntime.lastError = tostring(err)
+    end
+end
+
+-- 手动传送（按键触发）：
+--   长按「回家键」达到设定时长 → 立刻回到己方出生点（不受「本命已用」限制）
+--   轻按「传送键」→ 把角色传送到准心瞄准点（相机射线命中的位置前方一点点）
+local teleportRuntime = {
+    homeCount = 0,
+    tpCount = 0,
+    pendingKey = nil,  -- 正在等待用户按键的配置槽位："HOME_KEY" / "TP_KEY"
+    holdStart = {},
+    consumed = {},
+    bound = false,
+    last = nil,
+    lastError = nil,
+    lastAt = 0,
+    connections = {},
+}
+
+local function manualHome()
+    if os.clock() - (teleportRuntime.lastAt or 0) < 0.35 then return false end
+    local localEntity = getLocalEntity()
+    if not localEntity or not isAlive(localEntity) then
+        teleportRuntime.lastError = "notAlive"
+        return false
+    end
+    local root = localEntity.RootPart
+    if not root or not root.Parent then
+        teleportRuntime.lastError = "noRoot"
+        return false
+    end
+    local anchor = homeAnchorPosition()
+    if not anchor then
+        homeRuntime.spawn = findHomeSpawn()
+        anchor = homeAnchorPosition()
+    end
+    if not anchor then
+        teleportRuntime.lastError = "noSpawn"
+        return false
+    end
+    local ok, err = pcall(function()
+        root.CFrame = CFrame.new(anchor + Vector3.new(0, 3, 0))
+        root.AssemblyLinearVelocity = Vector3.zero
+    end)
+    if not ok then
+        teleportRuntime.lastError = tostring(err)
+        return false
+    end
+    teleportRuntime.lastAt = os.clock()
+    teleportRuntime.homeCount = teleportRuntime.homeCount + 1
+    teleportRuntime.lastError = nil
+    teleportRuntime.last = { mode = "manualHome", to = tostring(anchor), at = os.clock() }
+    return true
+end
+
+local function teleportToCrosshair()
+    if os.clock() - (teleportRuntime.lastAt or 0) < 0.35 then return false end
+    local localEntity = getLocalEntity()
+    if not localEntity or not isAlive(localEntity) then
+        teleportRuntime.lastError = "notAlive"
+        return false
+    end
+    local root = localEntity.RootPart
+    local camera = workspace.CurrentCamera
+    if not root or not root.Parent or not camera then
+        teleportRuntime.lastError = "noCamera"
+        return false
+    end
+    local origin = camera.CFrame.Position
+    local dir = camera.CFrame.LookVector
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local filter = {}
+    if localEntity.Character then table.insert(filter, localEntity.Character) end
+    for _, entry in pairs(enemyRangeRuntime.boxes) do
+        if entry.box then table.insert(filter, entry.box) end
+    end
+    for _, entry in pairs(headRangeRuntime.boxes) do
+        if entry.box then table.insert(filter, entry.box) end
+    end
+    params.FilterDescendantsInstances = filter
+    local okr, hit = pcall(function() return workspace:Raycast(origin, dir * 4000, params) end)
+    local target
+    local mode
+    if okr and hit then
+        -- 命中点沿法线外推 3 studs，避免卡进几何体里
+        target = hit.Position + hit.Normal * 3
+        mode = "hit:" .. tostring(hit.Instance and hit.Instance.Name or "?")
+    else
+        target = origin + dir * 60
+        mode = "free"
+    end
+    local ok, err = pcall(function()
+        root.CFrame = CFrame.new(target)
+        root.AssemblyLinearVelocity = Vector3.zero
+    end)
+    if not ok then
+        teleportRuntime.lastError = tostring(err)
+        return false
+    end
+    teleportRuntime.lastAt = os.clock()
+    teleportRuntime.tpCount = teleportRuntime.tpCount + 1
+    teleportRuntime.lastError = nil
+    teleportRuntime.last = { mode = "crosshair", detail = mode, to = tostring(target), at = os.clock() }
+    return true
+end
+
+
+
+-- 近战自瞄的攻击判定：只有挥砍期间才锁定（States:Has("Attacking") 或刚发出 Attack 指令）。
+local meleeCombatRuntime = { attacking = false, lastAttackAt = 0 }
+
+local function meleeIsAttacking(entity)
+    if not entity then return false end
+    local attacking = false
+    local ok = pcall(function() attacking = entity.States:Has("Attacking") == true end)
+    if not ok then attacking = getProp(entity, "Attacking") == true end
+    if attacking then meleeCombatRuntime.lastAttackAt = os.clock() end
+    meleeCombatRuntime.attacking = attacking
+    return attacking or (os.clock() - (meleeCombatRuntime.lastAttackAt or 0)) <= 0.2
 end
 
 -- 独立近战自瞄状态：与枪械锁定（activeTarget/aimLook）完全隔离，
@@ -1602,14 +1877,25 @@ local function computeBoxAssistState()
     if not entity or not isTargetable(entity) then return nil end
     local headBox = false
     pcall(function() headBox = bestBox:GetAttribute("LegionesHeadRange") == true end)
-    -- 头部盒只吸附到真实头部；普通盒取离准星射线最近的身体部位，改道角度最小
+    -- 只吸附到「真的露出来」的身体部位：目标整只躲在掩体后时不做改道，
+    -- 否则子弹会飞进掩体、客户端弹击中提示但服务端判无效（掉血为 0，这正是玩家反馈的毛病）。
     local part = nil
     if headBox then
-        part = findBodyPart(entity.Character, "Head") or nearestBodyPartToRay(entity.Character, rayOrigin, rayDirection)
+        part = getExposedPart(camera, localEntity, entity, findBodyPart(entity.Character, "Head"))
     else
-        part = nearestBodyPartToRay(entity.Character, rayOrigin, rayDirection) or getSilentAimPart(entity)
+        part = getExposedPart(camera, localEntity, entity, nil)
     end
-    if not part or not part.Parent then return nil end
+    if not part then
+        local candidate = nearestBodyPartToRay(entity.Character, rayOrigin, rayDirection)
+        if candidate then
+            local okLos, visible = pcall(hasLineOfSight, camera, localEntity, entity, candidate)
+            if okLos and visible == true then part = candidate end
+        end
+    end
+    if not part or not part.Parent then
+        boxAssistCache.blocked = (boxAssistCache.blocked or 0) + 1
+        return nil
+    end
     local origin = camera.CFrame.Position
     local aimPosition = predictAimPosition(camera, entity, part, info.projectileSpeed, info.projectileGravity)
         or part.Position
@@ -1661,9 +1947,12 @@ local trackingRuntime = {
     allies = {},
     characterAt = 0,
     lastTarget = nil,
+    heldTarget = nil, -- 本次开镜会话保持的锁定目标（关掉「自动锁定最近敌人」时用）
+    wasAimed = false,
+    session = 0,
     lastError = nil,
     stage = nil,
-    stats = { evaluated = 0, exposed = 0, candidates = 0 },
+    stats = { evaluated = 0, exposed = 0, candidates = 0, blocked = 0 },
 }
 
 local trackingCache = { at = 0, data = nil }
@@ -1677,7 +1966,16 @@ local function getTrackingTarget()
     if info.equipped == false then trackingRuntime.stage = "unequipped" return nil end
     if info.isMelee then trackingRuntime.stage = "melee" return nil end
     if Config.TRACKING_ADS_ONLY ~= false and info.aimed ~= true then trackingRuntime.stage = "notAimed" return nil end
-    trackingRuntime.stats = { evaluated = 0, exposed = 0, candidates = 0 }
+    trackingRuntime.stats = { evaluated = 0, exposed = 0, candidates = 0, blocked = 0 }
+
+    -- 开镜会话：每次从「没开镜」进入「开镜」时清空保持的目标，重新挑最近的那个。
+    local aimedNow = info.aimed == true
+    if aimedNow and trackingRuntime.wasAimed ~= true then
+        trackingRuntime.heldTarget = nil
+        trackingRuntime.lastTarget = nil
+        trackingRuntime.session = (trackingRuntime.session or 0) + 1
+    end
+    trackingRuntime.wasAimed = aimedNow
 
     local localTeam = teamOf(LocalPlayer.UserId)
     local localRoot = localEntity.RootPart
@@ -1710,16 +2008,21 @@ local function getTrackingTarget()
         local selfDistance = (pos - localPos).Magnitude
         if hardLimit and selfDistance > hardLimit then return nil end
         local part = nil
-        if Config.VISIBLE_PART_AIM then
+        -- 「只打露出的部位」：追踪也支持，目标进掩体时改锁露出的部位，完全被挡住就不追踪。
+        if Config.VISIBLE_PART_AIM or Config.TRACKING_EXPOSED_ONLY == true then
             part = getExposedPart(camera, localEntity, entity, nil)
             if part then trackingRuntime.stats.exposed = trackingRuntime.stats.exposed + 1 end
             if not part then return nil end
         else
             part = aimPartOf(entity, Config.TRACKING_PART)
             if not part then return nil end
-            if not Config.WALL_RECOGNITION then
-                local okVisible, visible = pcall(hasLineOfSight, camera, localEntity, entity, part)
-                if okVisible and visible ~= true then return nil end
+        end
+        -- 「墙后检测」：开着时要求从相机到目标部位有视线；关掉后墙后的敌人也参与追踪。
+        if Config.TRACKING_WALL_CHECK == true then
+            local okVisible, visible = pcall(hasLineOfSight, camera, localEntity, entity, part)
+            if okVisible and visible ~= true then
+                trackingRuntime.stats.blocked = (trackingRuntime.stats.blocked or 0) + 1
+                return nil
             end
         end
         local screen = camera:WorldToViewportPoint(part.Position)
@@ -1735,10 +2038,22 @@ local function getTrackingTarget()
         }
     end
 
-    -- 保持锁定：上次目标还有可打部位就继续打它，开火途中不因别人更近而换人。
+    -- 保持锁定只在「自动锁定最近敌人」开启时生效：那种模式下目标是按距离自动挑的，
+    -- 开火途中不因别人更近而换人。关闭时语义是「锁准心最近的那个」，不允许沿用上次目标，
+    -- 否则准心移到别人身上也仍然打在旧目标上。
     local entry = nil
     local previous = trackingRuntime.lastTarget
-    if previous and previous.entity then entry = evaluate(previous.entity) end
+    if autoNearest then
+        if previous and previous.entity then entry = evaluate(previous.entity) end
+    else
+        -- 关闭「自动锁定最近敌人」时的语义：一次开镜锁定当时最近的那个，
+        -- 只有该目标失效（死亡 / 进掩体被墙后检测挡住 / 走出 FOV）才换人。
+        local held = trackingRuntime.heldTarget
+        if held and held.entity then
+            entry = evaluate(held.entity)
+            if not entry then trackingRuntime.heldTarget = nil end
+        end
+    end
 
     if not entry then
         local best = nil
@@ -1760,12 +2075,14 @@ local function getTrackingTarget()
 
     if not entry then
         trackingRuntime.lastTarget = nil
+        trackingRuntime.heldTarget = nil
         trackingRuntime.stage = "noCandidate"
         return nil
     end
     trackingRuntime.stats.candidates = trackingRuntime.stats.candidates + 1
     trackingRuntime.stage = "ok"
     trackingRuntime.lastTarget = { entity = entry.entity, part = entry.part }
+    trackingRuntime.heldTarget = { entity = entry.entity }
     local aimPosition = predictAimPosition(camera, entry.entity, entry.part, info.projectileSpeed, info.projectileGravity)
         or entry.part.Position
     local camDelta = aimPosition - camPos
@@ -1838,7 +2155,9 @@ local function refreshTrackingCharacters()
             local character = entity.Character
             if character and character.Parent then
                 local ally = entity == localEntity
-                if not ally and Config.AIM_IGNORE_ALLY and localTeam ~= nil then
+                if not ally and localTeam ~= nil then
+                    -- 这份名单只给子弹过滤用（穿墙 / 无视队友），所以按队伍硬性分类：
+                    -- 队友不进入 Include 名单，否则穿墙时子弹会穿过对手打到队友身上。
                     local otherTeam = teamOf(userIdOf(entity))
                     if otherTeam ~= nil and otherTeam == localTeam then ally = true end
                 end
@@ -1854,9 +2173,8 @@ local function refreshTrackingCharacters()
     trackingRuntime.allies = allies
 end
 
--- 子弹碰撞过滤（queryParams hook 用）：
---   BULLET_PIERCE      → FilterType=Include，只与敌人角色相交（穿墙，含 hitscan 武器）
---   IGNORE_ALLY_HITBOX → 保持 Exclude，但把队友角色也加进去（队友不再挡子弹）
+-- 子弹碰撞过滤（queryParams hook 用）：只做「无视队友碰撞箱」——
+-- 保持 Exclude，把队友角色也加进去（队友不再挡子弹）。
 -- queryParams 返回的 RaycastParams 会被游戏缓存复用，所以第一次见到时快照原始
 -- FilterType / FilterDescendantsInstances，之后每次按当前开关重新计算并写回。
 local shotFilterRuntime = {
@@ -1867,8 +2185,8 @@ local shotFilterRuntime = {
     base = setmetatable({}, { __mode = "k" }),
     last = nil,
     lastError = nil,
-    appliedPierce = false,
     appliedAlly = false,
+    appliedPierce = false,
 }
 
 local function captureShotFilterBase(params, shooter)
@@ -1904,40 +2222,40 @@ end
 local function applyShotFilter(params, shooter)
     if typeof(params) ~= "RaycastParams" then return false end
     local snap = captureShotFilterBase(params, shooter)
-    local pierce = Config.BULLET_PIERCE == true
+    -- 子弹穿墙：把过滤改成「只认敌人角色」。queryParams 返回的同一个 RaycastParams
+    -- 同时被两条路径使用 —— hitscan（SniperRifle / AntiMaterialRifle 在 Predict 里
+    -- 直接 workspace:Raycast）和投射物（shot.Params 在 updateShot 每帧 Raycast）——
+    -- 所以在这一层把过滤换成 Include 敌人，两条路径都穿墙；队友/地形自然被忽略。
+    if Config.BULLET_PIERCE == true then
+        refreshTrackingCharacters()
+        local enemies = trackingRuntime.characters or {}
+        if #enemies > 0 then
+            params.FilterType = Enum.RaycastFilterType.Include
+            params.FilterDescendantsInstances = table.clone(enemies)
+            shotFilterRuntime.appliedPierce = true
+            shotFilterRuntime.appliedAlly = false
+            shotFilterRuntime.last = { pierce = true, ally = false, count = #enemies }
+            return true
+        end
+    end
+    shotFilterRuntime.appliedPierce = false
     local ignoreAlly = Config.IGNORE_ALLY_HITBOX == true
-    if not pierce and not ignoreAlly then
+    if not ignoreAlly then
         params.FilterType = snap.filterType
         params.FilterDescendantsInstances = snap.list
-        shotFilterRuntime.appliedPierce = false
         shotFilterRuntime.appliedAlly = false
-        shotFilterRuntime.last = { pierce = false, ally = false, count = #snap.list }
+        shotFilterRuntime.last = { ally = false, count = #snap.list }
         return false
     end
     refreshTrackingCharacters()
-    if pierce then
-        local list = trackingRuntime.characters or {}
-        if #list > 0 then
-            params.FilterType = Enum.RaycastFilterType.Include
-            params.FilterDescendantsInstances = list
-        else
-            params.FilterType = Enum.RaycastFilterType.Exclude
-            params.FilterDescendantsInstances = {}
-        end
-        shotFilterRuntime.appliedPierce = true
-        shotFilterRuntime.appliedAlly = false
-        shotFilterRuntime.last = { pierce = true, ally = false, count = #list }
-    else
-        params.FilterType = snap.filterType
-        local list = table.clone(snap.list)
-        for _, character in ipairs(trackingRuntime.allies or {}) do
-            if not table.find(list, character) then table.insert(list, character) end
-        end
-        params.FilterDescendantsInstances = list
-        shotFilterRuntime.appliedPierce = false
-        shotFilterRuntime.appliedAlly = true
-        shotFilterRuntime.last = { pierce = false, ally = true, count = #list }
+    params.FilterType = snap.filterType
+    local list = table.clone(snap.list)
+    for _, character in ipairs(trackingRuntime.allies or {}) do
+        if not table.find(list, character) then table.insert(list, character) end
     end
+    params.FilterDescendantsInstances = list
+    shotFilterRuntime.appliedAlly = true
+    shotFilterRuntime.last = { ally = true, count = #list }
     return true
 end
 
@@ -2003,9 +2321,8 @@ end
 
 local function steerShot(shot)
     if type(shot) ~= "table" then return end
-    local pierce = Config.BULLET_PIERCE == true
     local tracking = trackingRuntime.active == true
-    if not pierce and not tracking then return end
+    if not tracking then return end
     if shot.Released or shot.Finished or shot.ConfirmedPosition or shot.StopAfterFrame then return end
     local origin = shot.Origin
     local lastPosition = shot.LastPosition
@@ -2017,19 +2334,28 @@ local function steerShot(shot)
     if not root then return end
     if (origin - root.Position).Magnitude > 16 then return end
 
-    if pierce then
-        local params = shot.Params
-        trackingRuntime.parmType = typeof(params)
-        if typeof(params) == "RaycastParams" then
-            -- 与 queryParams hook 共用同一套过滤：只与敌人角色相交
-            pcall(applyShotFilter, params, nil)
-        end
-    end
-
     if tracking then
         local target = trackingRuntime.lastTarget
         local direction = nil
-        if target and target.part and target.part.Parent then
+        -- 墙后检测：射出的每一帧都复核一次视线，目标刚被掩体挡住就不再把子弹弯过去，
+        -- 否则会出现「子弹追到墙里、有击中提示却不掉血」的假命中。
+        local blocked = false
+        if Config.TRACKING_WALL_CHECK == true and target and target.part and target.part.Parent then
+            local params = RaycastParams.new()
+            params.FilterType = Enum.RaycastFilterType.Exclude
+            local filter = { localCharacter }
+            if target.entity and target.entity.Character then table.insert(filter, target.entity.Character) end
+            params.FilterDescendantsInstances = filter
+            params.RespectCanCollide = false
+            local delta = target.part.Position - origin
+            if delta.Magnitude > 0.01 then
+                local hit = workspace:Raycast(origin, delta, params)
+                blocked = hit ~= nil
+            end
+        end
+        if blocked then
+            trackingRuntime.blockedSkips = (trackingRuntime.blockedSkips or 0) + 1
+        elseif target and target.part and target.part.Parent then
             direction = solveShotAim(shot, target.entity, target.part)
         end
         if typeof(direction) ~= "Vector3" and typeof(trackingRuntime.aimPosition) == "Vector3" then
@@ -2203,117 +2529,7 @@ local function cleanupShotFilterHook()
         end)
     end
     shotFilterRuntime.hook = false
-    shotFilterRuntime.appliedPierce = false
     shotFilterRuntime.appliedAlly = false
-end
-
--- ============================================================================
--- 武器射速 / 蓄力时间 / 近战攻速（客户端侧 hook；服务端是否接受需实测）
--- ============================================================================
-local ballisticsRuntime = {
-    hook = false,
-    hooked = {},
-    hookCount = 0,
-    fireCalls = 0,
-    chargeCalls = 0,
-    lastBase = nil,
-    lastResult = nil,
-    lastError = nil,
-}
-
-local function installBallisticsHook()
-    if ballisticsRuntime.hook then return true end
-    local okReq, WB = pcall(function()
-        return require(ReplicatedStorage.Shared.Data.Weapons.WeaponBallistics)
-    end)
-    if not okReq or type(WB) ~= "table" then
-        ballisticsRuntime.lastError = "WeaponBallistics unavailable"
-        return false
-    end
-
-    local function wrap(name, factory)
-        local fn = WB[name]
-        if type(fn) ~= "function" or ballisticsRuntime.hooked[name] then return false end
-        local cloned = clonefunction(fn)
-        if not cloned then return false end
-        local ok = pcall(hookfunction, fn, factory(cloned))
-        if not ok then
-            ballisticsRuntime.lastError = "hookfunction failed: " .. name
-            return false
-        end
-        ballisticsRuntime.hooked[name] = { fn = fn, cloned = cloned }
-        ballisticsRuntime.hookCount = ballisticsRuntime.hookCount + 1
-        return true
-    end
-
-    wrap("FireInterval", function(cloned)
-        return function(...)
-            local interval, extra = cloned(...)
-            ballisticsRuntime.fireCalls = ballisticsRuntime.fireCalls + 1
-            if type(interval) == "number" then
-                ballisticsRuntime.lastBase = interval
-                if Config.WEAPON_SPEED_ON == true then
-                    local mult = math.clamp(tonumber(Config.WEAPON_FIRE_RATE_MULT) or 1, 1, 4)
-                    interval = interval / mult
-                end
-                ballisticsRuntime.lastResult = interval
-            end
-            return interval, extra
-        end
-    end)
-
-    wrap("ChargeInterval", function(cloned)
-        return function(...)
-            local interval = cloned(...)
-            ballisticsRuntime.chargeCalls = ballisticsRuntime.chargeCalls + 1
-            if type(interval) == "number" and Config.CHARGE_SPEED_ON == true then
-                local mult = math.clamp(tonumber(Config.CHARGE_SPEED_MULT) or 0.5, 0.1, 1)
-                interval = interval * mult
-            end
-            return interval
-        end
-    end)
-
-    ballisticsRuntime.hook = ballisticsRuntime.hookCount > 0
-    return ballisticsRuntime.hook
-end
-
-local function cleanupBallisticsHook()
-    if not ballisticsRuntime.hook then return end
-    for _, entry in pairs(ballisticsRuntime.hooked) do
-        pcall(replacefunction, entry.fn, entry.cloned)
-    end
-    ballisticsRuntime.hook = false
-end
-
--- 近战攻速：把本地角色正在播放的 M1 攻击动画速度乘以倍率（缩短前摇/后摇）
-local meleeSpeedRuntime = { lastError = nil, adjusted = 0 }
-local function applyMeleeAnimSpeed(entity)
-    if Config.MELEE_SPEED_ON ~= true then return end
-    if not entity or not entity.Character then return end
-    local info = getWeaponInfo(entity)
-    if not info or info.isMelee ~= true then return end
-    local def = info.definition
-    local anims = def and def.Animations
-    local m1 = anims and anims.M1
-    if type(m1) ~= "table" then return end
-    local ids = {}
-    for _, id in pairs(m1) do
-        if type(id) == "string" then ids[id] = true end
-    end
-    local humanoid = entity.Character:FindFirstChildOfClass("Humanoid")
-    local animator = humanoid and humanoid:FindFirstChildOfClass("Animator")
-    if not animator then return end
-    local ok, tracks = pcall(function() return animator:GetPlayingAnimationTracks() end)
-    if not ok or type(tracks) ~= "table" then return end
-    local mult = math.clamp(tonumber(Config.MELEE_SPEED_MULT) or 1.5, 1, 3)
-    for _, track in ipairs(tracks) do
-        local anim = track.Animation
-        if anim and ids[anim.AnimationId] then
-            pcall(function() track:AdjustSpeed(mult) end)
-            meleeSpeedRuntime.adjusted = meleeSpeedRuntime.adjusted + 1
-        end
-    end
 end
 
 -- 让每条 WeaponAim 上报都指向静默目标（含游戏自身 0.12s keepalive），
@@ -2334,7 +2550,15 @@ end
 
 local function handleOutgoingWeaponCommand(payload)
     if type(payload) ~= "table" then return end
-    if not isShotAction(payload.Action) then return end
+    if not isShotAction(payload.Action) then
+        -- 近战攻击指令（Attack / Heavy / 数字动作码）：记下时间，供「近战仅在攻击时锁定」使用
+        local action = payload.Action
+        local text = typeof(action) == "EnumItem" and action.Name or tostring(action)
+        if text == "Attack" or text == "AttackLeft" or text == "Heavy" or text == "2" or text == "3" then
+            meleeCombatRuntime.lastAttackAt = os.clock()
+        end
+        return
+    end
 
     local last = {
         at = os.clock(),
@@ -2583,7 +2807,8 @@ local function cleanupFeatureRuntime()
     end
     pcall(cleanupTrackingHook)
     pcall(cleanupShotFilterHook)
-    pcall(cleanupBallisticsHook)
+    if teleportRuntime.unbind then pcall(teleportRuntime.unbind) end
+    if moveRuntime.cleanup then pcall(moveRuntime.cleanup) end
 end
 
 -- 命中部位监视：包装网络层 WeaponHit.Fire，只记录命中部位名，
@@ -2646,7 +2871,7 @@ end
 -- 距敌人真实身体很远，服务端的回溯几何校验会拒收（RangedHitConstants 的容差只有
 -- 0.25~1.25 studs），表现为「命中却不掉血」。这里在 PackHitReport 打包之前，把上报
 -- 位置改到沿弹道最靠近目标真实部位的点，并把部位名换回真实部位名，让服务端校验通过。
-local hitFixRuntime = { hook = false, mode = nil, count = 0, fallbacks = 0, last = nil, error = nil }
+local hitFixRuntime = { hook = false, mode = nil, count = 0, fallbacks = 0, dropped = 0, last = nil, error = nil }
 
 local function pointInPart(part, pos, margin)
     local ok, rel = pcall(function() return part.CFrame:PointToObjectSpace(pos) end)
@@ -2655,6 +2880,18 @@ local function pointInPart(part, pos, margin)
     return math.abs(rel.X) <= half.X + margin
         and math.abs(rel.Y) <= half.Y + margin
         and math.abs(rel.Z) <= half.Z + margin
+end
+
+-- 命中点是否落在我们生成的受击盒里（用来判断这条上报是不是「打盒子」产生的）
+local function pointInRangeBox(pos)
+    if typeof(pos) ~= "Vector3" then return false end
+    for _, runtime in ipairs({ enemyRangeRuntime.boxes, headRangeRuntime.boxes }) do
+        for _, entry in pairs(runtime) do
+            local box = entry and entry.box
+            if box and box.Parent and pointInPart(box, pos, 0.2) then return true end
+        end
+    end
+    return false
 end
 
 local function insideRealBody(character, pos)
@@ -2697,21 +2934,25 @@ local function collectRangeBoxes()
 end
 
 local function fixBoxHitReport(report)
-    if type(report) ~= "table" then return end
-    if Config.ENEMY_RANGE_ON ~= true and Config.HEAD_RANGE_ON ~= true then return end
+    if type(report) ~= "table" then return "keep" end
+    if Config.ENEMY_RANGE_ON ~= true and Config.HEAD_RANGE_ON ~= true then return "keep" end
     local uid = report.TargetUserId
-    if type(uid) ~= "number" or uid == 0 then return end
+    if type(uid) ~= "number" or uid == 0 then return "keep" end
     local pos = report.Position
-    if typeof(pos) ~= "Vector3" then return end
-    local entity = findEntityByUserId(uid)
-    if not entity then return end
-    local character = entity.Character
-    if not character or not character.Parent then return end
-    -- 命中点本身就落在敌人真实身体上：不干预
-    if insideRealBody(character, pos) then return end
+    if typeof(pos) ~= "Vector3" then return "keep" end
     local partName = report.HitPartName
+    -- 只处理「打我们自己的受击盒」产生的上报；正常打在身体上的命中一律放行
+    local fromBox = pointInRangeBox(pos)
+        or (type(partName) == "string" and string.find(partName, "RangeBox") ~= nil)
+    if not fromBox then return "keep" end
+    local entity = findEntityByUserId(uid)
+    if not entity then return "drop" end
+    local character = entity.Character
+    if not character or not character.Parent then return "drop" end
+    -- 命中点本身就落在敌人真实身体上：不干预
+    if insideRealBody(character, pos) then return "keep" end
     local realPart = (type(partName) == "string" and findBodyPart(character, partName)) or nearestRealPart(character, pos)
-    if not realPart then return end
+    if not realPart then return "keep" end
     local fromDist = (pos - realPart.Position).Magnitude
     local origin = featureRuntime.lastShotOrigin
     if typeof(origin) == "Vector3" then
@@ -2725,6 +2966,7 @@ local function fixBoxHitReport(report)
             if localEntity and localEntity.Character then table.insert(filter, localEntity.Character) end
             params.FilterDescendantsInstances = filter
             local okr, res = pcall(function() return workspace:Raycast(origin, dir * (ray.Magnitude + 16), params) end)
+            local blockedAt = nil
             if okr and res and res.Instance and res.Instance.Parent then
                 if res.Instance:IsDescendantOf(character) and res.Instance:IsA("BasePart") and not isRangeBoxPart(res.Instance) then
                     -- 弹道本来就会打到真实身体：把上报点换成那个真实命中点
@@ -2733,30 +2975,39 @@ local function fixBoxHitReport(report)
                     report.HitPartName = res.Instance.Name
                     hitFixRuntime.count = hitFixRuntime.count + 1
                     hitFixRuntime.last = { mode = "ray", uid = uid, to = res.Instance.Name, dist = fromDist, from = { x = pos.X, y = pos.Y, z = pos.Z } }
-                    return
+                    return "keep"
                 end
+                blockedAt = (res.Position - origin).Magnitude
             end
-            -- 弹道本身打不到真实身体：取弹道上最靠近真实部位中心的点，仍在服务端容差内才接受
+            -- 弹道本身打不到真实身体：取弹道上最靠近真实部位中心的点，仍在服务端容差内、
+            -- 且弹道到达该点之前没有被掩体挡住，才接受
             local t = (realPart.Position - origin):Dot(dir)
-            if t > 0 then
+            if t > 0 and (blockedAt == nil or t <= blockedAt) then
                 local onRay = origin + dir * t
                 local lateral = (onRay - realPart.Position).Magnitude
-                if lateral <= 2.0 then
+                if lateral <= 1.0 then
                     report.Position = onRay
                     report.HitPartName = realPart.Name
                     hitFixRuntime.count = hitFixRuntime.count + 1
                     hitFixRuntime.last = { mode = "ray-clamped", uid = uid, to = realPart.Name, dist = fromDist, lateral = lateral, from = { x = pos.X, y = pos.Y, z = pos.Z } }
-                    return
+                    return "keep"
                 end
             end
         end
     end
-    -- 兜底：直接报到真实部位中心
-    report.Position = realPart.Position
-    report.HitPartName = realPart.Name
+    -- 兜底：这条命中无法自洽 —— 弹道到不了真实身体（或中间隔着掩体），改报只会被服务端
+    -- 几何校验拒收，客户端却会弹出击中提示，表现就是「敌人躲在掩体后有击中提示但不掉血」。
+    -- 这种上报直接丢弃：既不发网络、也不显示命中提示。
     hitFixRuntime.fallbacks = hitFixRuntime.fallbacks + 1
-    hitFixRuntime.count = hitFixRuntime.count + 1
-    hitFixRuntime.last = { mode = "center", uid = uid, to = realPart.Name, dist = fromDist, from = { x = pos.X, y = pos.Y, z = pos.Z } }
+    hitFixRuntime.last = {
+        mode = "drop",
+        uid = uid,
+        to = realPart.Name,
+        dist = fromDist,
+        blockedAt = blockedAt,
+        from = { x = pos.X, y = pos.Y, z = pos.Z },
+    }
+    return "drop"
 end
 
 local function installHitReportFix()
@@ -2776,8 +3027,14 @@ local function installHitReportFix()
                 at = os.clock(),
             }
         end
-        local ok, err = pcall(fixBoxHitReport, report)
-        if not ok then hitFixRuntime.error = tostring(err) end
+        local ok, result = pcall(fixBoxHitReport, report)
+        if not ok then
+            hitFixRuntime.error = tostring(result)
+        elseif result == "drop" then
+            -- 丢弃：不发上报、不弹命中提示（服务端本来也会拒收）
+            hitFixRuntime.dropped = hitFixRuntime.dropped + 1
+            return
+        end
         return baseCall(report, ...)
     end
     if type(hookfunction) == "function" and type(clonefunction) == "function" then
@@ -2819,7 +3076,13 @@ pcall(installHitMonitor)
 pcall(installHitReportFix)
 pcall(installTrackingHook)
 pcall(installShotFilterHook)
-pcall(installBallisticsHook)
+
+local moveRuntime = {
+    hooked = {},
+    hook = false,
+    hookCount = 0,
+    retryAt = 0,
+}
 
 local function getFeatureDebug()
     return {
@@ -2862,34 +3125,64 @@ local function getFeatureDebug()
         trackingTargetName = trackingCache.data and trackingCache.data.targetName or nil,
         trackingTargetUserId = trackingCache.data and trackingCache.data.targetUserId or nil,
         trackingPartName = trackingCache.data and trackingCache.data.partName or nil,
-        bulletPierceParams = trackingRuntime.parmType or nil,
+        trackingWallCheck = Config.TRACKING_WALL_CHECK == true,
+        trackingExposedOnly = Config.TRACKING_EXPOSED_ONLY == true,
+        trackingBlocked = trackingRuntime.stats and trackingRuntime.stats.blocked or 0,
+        trackingBlockedSkips = trackingRuntime.blockedSkips or 0,
+        trackingHeld = trackingRuntime.heldTarget ~= nil,
+        trackingSession = trackingRuntime.session or 0,
+        trackingAimed = trackingRuntime.wasAimed == true,
         hookCalls = trackingRuntime.hookCalls or 0,
         hookCount = trackingRuntime.hookCount or 0,
         shotProbe = trackingRuntime.shotProbe or "",
-        bulletPierce = Config.BULLET_PIERCE == true,
         ignoreAllyHitbox = Config.IGNORE_ALLY_HITBOX == true,
+        bulletPierce = Config.BULLET_PIERCE == true,
+        shotFilterAppliedPierce = shotFilterRuntime.appliedPierce,
+        hitFixDropped = hitFixRuntime.dropped or 0,
+        hitFixCount = hitFixRuntime.count or 0,
+        hitFixLast = hitFixRuntime.last,
+        homeKey = Config.HOME_KEY,
+        homeHold = Config.HOME_HOLD,
+        tpKey = Config.TP_KEY,
+        homeKeyCount = teleportRuntime.homeCount or 0,
+        tpKeyCount = teleportRuntime.tpCount or 0,
+        teleportLast = teleportRuntime.last,
+        teleportLastError = teleportRuntime.lastError,
+        speedOn = Config.SPEED_ON == true,
+        speedMult = Config.SPEED_MULT,
+        speedApplied = moveRuntime.speedApplied or 0,
+        speedCalls = moveRuntime.speedCalls or 0,
+        speedLastBase = moveRuntime.lastBaseSpeed,
+        noclipOn = Config.NOCLIP_ON == true,
+        noclipSkips = moveRuntime.noclipSkips or 0,
+        flyOn = Config.FLY_ON == true,
+        flyTicks = moveRuntime.flyTicks or 0,
+        flySpeed = Config.FLY_SPEED,
+        moveHook = moveRuntime.hook,
+        moveHookCount = moveRuntime.hookCount or 0,
+        moveLastError = moveRuntime.lastError,
         shotFilterHook = shotFilterRuntime.hook,
         shotFilterHookCount = shotFilterRuntime.hookCount or 0,
         shotFilterCalls = shotFilterRuntime.calls or 0,
-        shotFilterAppliedPierce = shotFilterRuntime.appliedPierce,
         shotFilterAppliedAlly = shotFilterRuntime.appliedAlly,
         shotFilterLast = shotFilterRuntime.last,
         shotFilterError = shotFilterRuntime.lastError,
-        ballisticsHook = ballisticsRuntime.hook,
-        ballisticsHookCount = ballisticsRuntime.hookCount or 0,
-        ballisticsFireCalls = ballisticsRuntime.fireCalls or 0,
-        ballisticsChargeCalls = ballisticsRuntime.chargeCalls or 0,
-        ballisticsLastBase = ballisticsRuntime.lastBase,
-        ballisticsLastResult = ballisticsRuntime.lastResult,
-        ballisticsError = ballisticsRuntime.lastError,
-        weaponSpeedOn = Config.WEAPON_SPEED_ON == true,
-        weaponFireRateMult = Config.WEAPON_FIRE_RATE_MULT,
-        chargeSpeedOn = Config.CHARGE_SPEED_ON == true,
-        chargeSpeedMult = Config.CHARGE_SPEED_MULT,
-        meleeSpeedOn = Config.MELEE_SPEED_ON == true,
-        meleeSpeedMult = Config.MELEE_SPEED_MULT,
-        meleeSpeedAdjusted = meleeSpeedRuntime.adjusted,
-        meleeSpeedError = meleeSpeedRuntime.lastError,
+        boxAssistBlocked = boxAssistCache.blocked or 0,
+        meleeAttackOnly = Config.MELEE_AIM_ATTACK_ONLY ~= false,
+        meleeAttacking = meleeCombatRuntime.attacking == true,
+        autoHomeOn = Config.AUTO_HOME_ON == true,
+        autoHomePercent = Config.AUTO_HOME_PERCENT,
+        autoHomeIncludeArmour = Config.AUTO_HOME_INCLUDE_ARMOUR ~= false,
+        autoHomeCount = homeRuntime.count or 0,
+        autoHomeSpawn = homeRuntime.spawn and homeRuntime.spawn.Name or nil,
+        autoHomeUsedThisLife = homeRuntime.usedThisLife == true,
+        autoHomeLife = homeRuntime.life or 0,
+        autoHomeAnchor = homeRuntime.lifeSpawnPos and tostring(homeRuntime.lifeSpawnPos) or nil,
+        autoHomeError = homeRuntime.lastError,
+        autoHomeChecks = homeRuntime.checks or 0,
+        autoHomeMinPercent = homeRuntime.minPercent,
+        autoHomeLastPercent = homeRuntime.lastPercent,
+        autoHomeReason = homeRuntime.lastReason,
         headRangeOn = Config.HEAD_RANGE_ON == true,
         headRange = Config.HEAD_RANGE,
         headRangeAssist = Config.HEAD_RANGE_ASSIST ~= false,
@@ -2981,8 +3274,18 @@ local function render(dt)
         and (tonumber(Config.MELEE_FOV) or 300)
         or getAimFov(meleeMode)
     local silentFov = tonumber(Config.SILENT_FOV) or 500
-    local aimCircleOn = showFov and localAlive and (Config.AIM == true or meleeFreeMode)
-    local silentCircleOn = showFov and Config.SILENT_AIM == true and localAlive
+    -- 普通自瞄圈与「仅开镜生效」绑定：AIM_ADS_ONLY 开着时没开镜就不画（近战独立自瞄不受限）。
+    local aimAllowed = localAlive and (Config.AIM == true or meleeFreeMode)
+    if aimAllowed and meleeFreeMode ~= true and Config.AIM_ADS_ONLY == true then
+        aimAllowed = weaponInfo ~= nil and weaponInfo.equipped ~= false
+            and (weaponInfo.isMelee == true or weaponInfo.aimed == true)
+    end
+    local aimCircleOn = showFov and aimAllowed
+    -- 静默圈跟静默瞄准的生效条件完全绑定：仅开镜生效时，没开镜就不画（近战不设限）。
+    local silentAllowed = Config.SILENT_AIM == true and localAlive
+        and weaponInfo ~= nil and weaponInfo.equipped ~= false
+        and (weaponInfo.isMelee == true or Config.AIM_ADS_ONLY ~= true or weaponInfo.aimed == true)
+    local silentCircleOn = showFov and silentAllowed
     fovCircle.Visible = aimCircleOn
     if aimCircleOn then
         fovCircle.Position = center
@@ -3013,12 +3316,12 @@ local function render(dt)
         rangeErrorWarned = true
         warn("[LegionesHelper] enemy range error: " .. tostring(rangeErr))
     end
+    pcall(updateAutoHome, localAlive and localEntity or nil)
     local headRangeOk, headRangeErr = pcall(updateHeadRange, localAlive and localEntity or nil)
     if not headRangeOk and not rangeErrorWarned then
         rangeErrorWarned = true
         warn("[LegionesHelper] head range error: " .. tostring(headRangeErr))
     end
-    pcall(applyMeleeAnimSpeed, localAlive and localEntity or nil)
     centerDot.Visible = fovCircle.Visible or silentCircle.Visible or trackCircle.Visible
     if centerDot.Visible then
         centerDot.Position = center
@@ -3206,7 +3509,18 @@ local function render(dt)
         meleeNextRequested = false
     end
     if meleeFreeMode then
+        -- 近战只在挥砍时锁定：没在攻击就完全不锁人（Config.MELEE_AIM_ATTACK_ONLY 关闭时保持旧行为）
+        local attackOnly = Config.MELEE_AIM_ATTACK_ONLY ~= false
+        local attacking = (not attackOnly) or meleeIsAttacking(localEntity)
+        if not attacking then
+            meleeAimLook = nil
+            meleeTarget = nil
+            meleeEntry = nil
+            meleeTargetSince = 0
+            meleeTargetLastSeen = 0
+        end
         local meleeLock = math.clamp(tonumber(Config.MELEE_LOCK_STRENGTH) or 0.85, 0, 1)
+        if attacking then
         if meleeLock <= 0 then
             meleeAimLook = nil
         elseif meleeAimLook then
@@ -3294,6 +3608,7 @@ local function render(dt)
             meleeAimLook = nil
             meleeTarget = nil
             meleeEntry = nil
+        end
         end
     end
 
@@ -3463,6 +3778,386 @@ local function notify(title, content, icon, duration)
         })
     end)
 end
+
+-- 按键绑定：同一个键默认同时承担「长按回家」与「轻按传送准心」，
+-- 长按时长和两个键都可以在窗口里改（改完写进配置文件）。
+local UserInputService = game:GetService("UserInputService")
+
+local KEY_LABELS = {
+    ButtonR3 = "右摇杆按下(RS)",
+    ButtonL3 = "左摇杆按下(LS)",
+    ButtonR2 = "RT",
+    ButtonL2 = "LT",
+    ButtonR1 = "RB",
+    ButtonL1 = "LB",
+    ButtonA = "A",
+    ButtonB = "B",
+    ButtonX = "X",
+    ButtonY = "Y",
+    ButtonSelect = "View",
+    ButtonStart = "Menu",
+    LeftShift = "LeftShift",
+    RightShift = "RightShift",
+    LeftAlt = "LeftAlt",
+    LeftControl = "LeftCtrl",
+    LeftBracket = "[",
+    RightBracket = "]",
+    Backquote = "`",
+    CapsLock = "CapsLock",
+    Tab = "Tab",
+    Insert = "Insert",
+    Delete = "Delete",
+    Home = "Home",
+    End = "End",
+    PageUp = "PageUp",
+    PageDown = "PageDown",
+}
+
+local function keyLabel(name)
+    if type(name) ~= "string" then return "未设置" end
+    if KEY_LABELS[name] then return KEY_LABELS[name] end
+    local ok, enum = pcall(function() return Enum.KeyCode[name] end)
+    if ok and enum then return name end
+    return name
+end
+
+local function setPendingKey(slot)
+    teleportRuntime.pendingKey = slot
+    notify(
+        "按键设置",
+        slot == "HOME_KEY" and "现在按下你要用作「长按回家」的按键" or "现在按下你要用作「传送准心」的按键",
+        "keyboard",
+        6
+    )
+end
+
+local function bindTeleportKeys()
+    if teleportRuntime.bound then return end
+    teleportRuntime.bound = true
+    local function onBegan(input)
+        if not input or not input.KeyCode then return end
+        local name = input.KeyCode.Name
+        if name == "Unknown" then return end
+        if teleportRuntime.pendingKey then
+            local slot = teleportRuntime.pendingKey
+            teleportRuntime.pendingKey = nil
+            Config[slot] = name
+            pcall(scheduleSave)
+            notify("按键已设置", (slot == "HOME_KEY" and "长按回家" or "传送准心") .. " → " .. keyLabel(name), "keyboard", 4)
+            return
+        end
+        local startAt = os.clock()
+        teleportRuntime.holdStart[name] = startAt
+        teleportRuntime.consumed[name] = false
+        if name == Config.HOME_KEY then
+            task.spawn(function()
+                local hold = math.clamp(tonumber(Config.HOME_HOLD) or 0.3, 0.05, 5)
+                task.wait(hold)
+                if teleportRuntime.holdStart[name] ~= startAt then return end
+                if teleportRuntime.consumed[name] then return end
+                teleportRuntime.consumed[name] = true
+                pcall(manualHome)
+            end)
+        end
+    end
+    local function onEnded(input)
+        if not input or not input.KeyCode then return end
+        local name = input.KeyCode.Name
+        local startAt = teleportRuntime.holdStart[name]
+        teleportRuntime.holdStart[name] = nil
+        local consumed = teleportRuntime.consumed[name]
+        teleportRuntime.consumed[name] = nil
+        if startAt and not consumed and name == Config.TP_KEY then
+            pcall(teleportToCrosshair)
+        end
+    end
+    table.insert(teleportRuntime.connections, UserInputService.InputBegan:Connect(function(input)
+        pcall(onBegan, input)
+    end))
+    table.insert(teleportRuntime.connections, UserInputService.InputEnded:Connect(function(input)
+        pcall(onEnded, input)
+    end))
+end
+
+local function unbindTeleportKeys()
+    for _, conn in ipairs(teleportRuntime.connections) do
+        pcall(function() conn:Disconnect() end)
+    end
+    teleportRuntime.connections = {}
+    teleportRuntime.bound = false
+end
+
+teleportRuntime.unbind = unbindTeleportKeys
+
+--------------------------------------------------------------------------------
+-- 角色移动：加速 / 飞天 / 穿墙
+--------------------------------------------------------------------------------
+moveRuntime.lib = (function()
+    moveRuntime.hooked = {}
+    moveRuntime.hook = false
+    moveRuntime.hookCount = 0
+    moveRuntime.lastError = nil
+    moveRuntime.speedCalls = 0
+    moveRuntime.speedApplied = 0
+    moveRuntime.lastBaseSpeed = nil
+    moveRuntime.noclipSkips = 0
+    moveRuntime.flyActive = false
+    moveRuntime.flyPos = nil
+    moveRuntime.flyTicks = 0
+    moveRuntime.renderConn = nil
+    moveRuntime.retryAt = 0
+
+    local function isLocalLocomotion(loco)
+        if type(loco) ~= "table" then return false end
+        local localEntity = getLocalEntity()
+        if not localEntity then return false end
+        local mine = localEntity.Locomotion
+        if mine ~= nil and loco == mine then return true end
+        local ok = pcall(function()
+            return localEntity.RootPart ~= nil and loco.RootPart ~= nil and loco.RootPart == localEntity.RootPart
+        end)
+        return ok == true
+    end
+
+    local function installHooks()
+        if moveRuntime.hook then return true end
+        local localEntity = getLocalEntity()
+        local loco = localEntity and localEntity.Locomotion
+        if not loco then
+            moveRuntime.lastError = "noLocomotion"
+            return false
+        end
+        local installed = 0
+        local function hookMethod(name, factory)
+            local fn = nil
+            local okGet = pcall(function() fn = loco[name] end)
+            if not okGet or type(fn) ~= "function" then return end
+            if moveRuntime.hooked[fn] then return end
+            local cloned = nil
+            local ok = pcall(function()
+                cloned = clonefunction(fn)
+                hookfunction(fn, factory(cloned))
+            end)
+            if ok and cloned then
+                moveRuntime.hooked[fn] = { fn = fn, cloned = cloned, name = name }
+                installed = installed + 1
+            else
+                moveRuntime.lastError = "hookFailed:" .. tostring(name)
+            end
+        end
+
+        hookMethod("SetSpeed", function(cloned)
+            return function(self, speed, ...)
+                moveRuntime.speedCalls = moveRuntime.speedCalls + 1
+                if type(speed) == "number" and speed > 0 and isLocalLocomotion(self) then
+                    moveRuntime.lastBaseSpeed = speed
+                    -- 倍率统一在 _LimitDriveVelocity 处乘（驱动速度只乘一次）
+                end
+                return cloned(self, speed, ...)
+            end
+        end)
+
+        -- 每帧兜底：SetSpeed 之外的路径把 WalkSpeed 写回原值时补回倍率
+        function moveRuntime.enforceSpeed()
+            local localEntity = getLocalEntity()
+            local loco = localEntity and localEntity.Locomotion
+            if not loco then return end
+            local mult = tonumber(Config.SPEED_MULT) or 2.5
+            if Config.SPEED_ON ~= true then
+                local base = moveRuntime.lastBaseSpeed
+                if moveRuntime.speedHeld and type(base) == "number" and base > 0 then
+                    pcall(function() loco.WalkSpeed = base end)
+                    moveRuntime.speedHeld = false
+                end
+                return
+            end
+            local cur = loco.WalkSpeed
+            if type(cur) ~= "number" or cur <= 0 then return end
+            local base = moveRuntime.lastBaseSpeed
+            -- SetSpeed 已被我们透传，cur 通常就是权威基础速度；若已经是放大值则不再叠加
+            local target
+            if type(base) == "number" and base > 0 and math.abs(cur - base * mult) < 0.01 then
+                target = cur
+            elseif type(base) == "number" and base > 0 then
+                target = base * mult
+            else
+                target = cur * mult
+            end
+            if math.abs(cur - target) > 0.01 then
+                pcall(function() loco.WalkSpeed = target end)
+                moveRuntime.speedApplied = moveRuntime.speedApplied + 1
+                moveRuntime.speedHeld = true
+            end
+        end
+
+        hookMethod("_FindDriveStep", function(cloned)
+            return function(self, ...)
+                if Config.NOCLIP_ON == true and isLocalLocomotion(self) then
+                    moveRuntime.noclipSkips = moveRuntime.noclipSkips + 1
+                    return nil
+                end
+                return cloned(self, ...)
+            end
+        end)
+
+        hookMethod("_LimitDriveVelocity", function(cloned)
+            return function(self, velocity, dt, grounded, ...)
+                if Config.NOCLIP_ON == true and isLocalLocomotion(self)
+                    and typeof(velocity) == "Vector3" then
+                    local root = self.RootPart
+                    if root then
+                        local vy = root.AssemblyLinearVelocity.Y
+                        pcall(function()
+                            root.AssemblyLinearVelocity = Vector3.new(velocity.X, vy, velocity.Z)
+                        end)
+                    end
+                    moveRuntime.noclipSkips = moveRuntime.noclipSkips + 1
+                    return velocity
+                end
+                return cloned(self, velocity, dt, grounded, ...)
+            end
+        end)
+
+        if installed == 0 then
+            moveRuntime.lastError = moveRuntime.lastError or "noFunctions"
+            return false
+        end
+        moveRuntime.hook = true
+        moveRuntime.hookCount = installed
+        return true
+    end
+
+    local function stopFly()
+        if not moveRuntime.flyActive then return end
+        moveRuntime.flyActive = false
+        moveRuntime.flyPos = nil
+        local localEntity = getLocalEntity()
+        local loco = localEntity and localEntity.Locomotion
+        if loco and type(loco.SetMoveDirection) == "function" then
+            pcall(function() loco:SetMoveDirection(Vector3.zero) end)
+        end
+    end
+
+    local function updateFly(dt)
+        if Config.FLY_ON ~= true then
+            stopFly()
+            return
+        end
+        local localEntity = getLocalEntity()
+        if not localEntity or not isAlive(localEntity) then
+            stopFly()
+            return
+        end
+        local root = localEntity.RootPart
+        local camera = workspace.CurrentCamera
+        if not root or not root.Parent or not camera then return end
+
+        if (not moveRuntime.flyActive) or (not moveRuntime.flyPos)
+            or (moveRuntime.flyPos - root.Position).Magnitude > 40 then
+            moveRuntime.flyPos = root.Position
+            moveRuntime.flyActive = true
+        end
+
+        local cf = camera.CFrame
+        local fwd = Vector3.new(cf.LookVector.X, 0, cf.LookVector.Z)
+        local right = Vector3.new(cf.RightVector.X, 0, cf.RightVector.Z)
+        if fwd.Magnitude > 0.001 then fwd = fwd.Unit else fwd = Vector3.new(0, 0, -1) end
+        if right.Magnitude > 0.001 then right = right.Unit else right = Vector3.new(1, 0, 0) end
+
+        local dir = Vector3.zero
+        local okKeys, keys = pcall(function()
+            return {
+                w = UserInputService:IsKeyDown(Enum.KeyCode.W),
+                s = UserInputService:IsKeyDown(Enum.KeyCode.S),
+                a = UserInputService:IsKeyDown(Enum.KeyCode.A),
+                d = UserInputService:IsKeyDown(Enum.KeyCode.D),
+                up = UserInputService:IsKeyDown(Enum.KeyCode.Space),
+                down = UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) or UserInputService:IsKeyDown(Enum.KeyCode.ButtonL2),
+            }
+        end)
+        if okKeys and type(keys) == "table" then
+            -- 水平移动完全跟随移动键（相对相机水平朝向）
+            if keys.w then dir = dir + fwd end
+            if keys.s then dir = dir - fwd end
+            if keys.a then dir = dir - right end
+            if keys.d then dir = dir + right end
+        end
+        local okPad, pad = pcall(function()
+            return UserInputService:GetGamepadState(Enum.UserInputType.Gamepad1)
+        end)
+        if okPad and type(pad) == "table" then
+            for _, state in ipairs(pad) do
+                if state.KeyCode == Enum.KeyCode.Thumbstick1 and state.Position then
+                    -- 本作摇杆上报的 X/Y 与常规相反：左推为 +X、前推为 +Y，这里取反修正
+                    dir = dir + right * (-state.Position.X) + fwd * state.Position.Y
+                end
+            end
+        end
+        -- 升降与视角绑定：抬头上升、低头下降（死区避免平视时漂移）；Space/Ctrl 仍可额外升降
+        local pitch = math.clamp(cf.LookVector.Y, -1, 1)
+        if math.abs(pitch) > 0.12 then
+            dir = dir + Vector3.new(0, pitch, 0)
+        end
+        if okKeys and type(keys) == "table" then
+            if keys.up then dir = dir + Vector3.new(0, 1, 0) end
+            if keys.down then dir = dir - Vector3.new(0, 1, 0) end
+        end
+
+        local speed = tonumber(Config.FLY_SPEED) or 60
+        if dir.Magnitude > 0.001 then
+            moveRuntime.flyPos = moveRuntime.flyPos + dir.Unit * speed * math.clamp(dt, 0, 0.1)
+        end
+
+        local loco = localEntity.Locomotion
+        if loco and type(loco.SetMoveDirection) == "function" then
+            pcall(function() loco:SetMoveDirection(Vector3.zero) end)
+        end
+
+        local rotation = root.CFrame - root.CFrame.Position
+        local okSet = pcall(function()
+            root.CFrame = CFrame.new(moveRuntime.flyPos) * rotation
+            root.AssemblyLinearVelocity = Vector3.zero
+            root.AssemblyAngularVelocity = Vector3.zero
+        end)
+        if okSet then
+            moveRuntime.flyTicks = moveRuntime.flyTicks + 1
+        end
+    end
+
+    local function bind()
+        if moveRuntime.renderConn then return end
+        moveRuntime.renderConn = RunService.RenderStepped:Connect(function(dt)
+            if not moveRuntime.hook then
+                local now = os.clock()
+                if now >= (moveRuntime.retryAt or 0) then
+                    moveRuntime.retryAt = now + 2
+                    pcall(installHooks)
+                end
+            end
+            pcall(updateFly, dt)
+            if moveRuntime.enforceSpeed then pcall(moveRuntime.enforceSpeed) end
+        end)
+    end
+
+    local function unbind()
+        for _, entry in pairs(moveRuntime.hooked) do
+            pcall(function() replacefunction(entry.fn, entry.cloned) end)
+        end
+        moveRuntime.hooked = {}
+        moveRuntime.hook = false
+        moveRuntime.hookCount = 0
+        stopFly()
+        if moveRuntime.renderConn then
+            pcall(function() moveRuntime.renderConn:Disconnect() end)
+            moveRuntime.renderConn = nil
+        end
+    end
+
+    return { install = installHooks, bind = bind, unbind = unbind, stop = stopFly }
+end)()
+
+moveRuntime.cleanup = moveRuntime.lib and moveRuntime.lib.unbind
+
 
 local function safeBuild(label, fn)
     local ok, err = pcall(fn)
@@ -3684,6 +4379,15 @@ safeBuild("自瞄", function()
         Step = 0.05,
         Callback = function(v)
             Config.MELEE_LOCK_STRENGTH = math.clamp(tonumber(v) or 0.85, 0, 1)
+        end,
+    })
+    section:Toggle({
+        Title = "近战仅攻击时锁定",
+        Desc = "开启：只有挥砍（Attacking）期间才锁人，平时完全不动视角；关闭：装备近战就一直锁定目标",
+        Icon = "sword",
+        Value = Config.MELEE_AIM_ATTACK_ONLY ~= false,
+        Callback = function(v)
+            Config.MELEE_AIM_ATTACK_ONLY = v == true
         end,
     })
     section:Toggle({
@@ -3935,7 +4639,7 @@ safeBuild("追踪", function()
     })
     section:Toggle({
         Title = "自动锁定最近敌人",
-        Desc = "开启：按离自己最近选敌；关闭：按屏幕准心最近选敌，目标进掩体/失效后才重选",
+        Desc = "开启：每帧按离自己最近重选并自动切换；关闭：一次开镜锁定当时离准心最近的目标，只有它进掩体/死亡/出 FOV 才换人",
         Icon = "target",
         Value = Config.TRACKING_AUTO_LOCK,
         Callback = function(v)
@@ -3949,6 +4653,26 @@ safeBuild("追踪", function()
         Value = Config.TRACKING_ADS_ONLY,
         Callback = function(v)
             Config.TRACKING_ADS_ONLY = v == true
+        end,
+    })
+    section:Toggle({
+        Title = "墙后检测",
+        Desc = "开启：只追踪从相机到目标部位有视线的敌人（子弹不会为了追人而撞墙）；"
+            .. "关闭：墙后的敌人也会被追踪（独立于自瞄页的「墙后识别」）",
+        Icon = "eye-off",
+        Value = Config.TRACKING_WALL_CHECK ~= false,
+        Callback = function(v)
+            Config.TRACKING_WALL_CHECK = v == true
+        end,
+    })
+    section:Toggle({
+        Title = "只打露出的部位",
+        Desc = "开启：目标进掩体时改锁其露出来的部位（头→躯干→四肢），完全被挡住就不追踪；"
+            .. "只作用于子弹追踪，独立于自瞄页的同名开关",
+        Icon = "eye",
+        Value = Config.TRACKING_EXPOSED_ONLY == true,
+        Callback = function(v)
+            Config.TRACKING_EXPOSED_ONLY = v == true
         end,
     })
     section:Paragraph({
@@ -3995,17 +4719,18 @@ safeBuild("功能", function()
         end,
     })
     local pierceSection = FeatureTab:Section({
-        Title = "子弹穿墙",
-        Desc = "让本地子弹只与角色碰撞",
+        Title = "子弹过滤",
+        Desc = "本地子弹的碰撞过滤",
         Icon = "shield",
         Opened = true,
     })
     pierceSection:Toggle({
         Title = "子弹穿墙",
-        Desc = "把本地子弹的碰撞过滤改成只与角色相交：子弹不再被墙挡住，可直接打到墙后的敌人；"
-            .. "命中与伤害仍由游戏弹道上报，服务端正常结算",
-        Icon = "shield",
-        Value = Config.BULLET_PIERCE,
+        Desc = "把本地子弹射线的过滤换成「只认敌人角色」：地形、建筑、掩体、队友一律不拦子弹，"
+            .. "子弹直接打到墙后的敌人（hitscan 狙击枪和投射物武器都生效）。"
+            .. "命中提示与伤害仍由服务端复核，穿墙打中但被服务端拒收时不会掉血。",
+        Icon = "wall",
+        Value = Config.BULLET_PIERCE == true,
         Callback = function(v)
             Config.BULLET_PIERCE = v == true
         end,
@@ -4103,12 +4828,12 @@ safeBuild("功能", function()
     })
     headRangeSection:Slider({
         Title = "头部盒边长（studs）",
-        Desc = "1.5 ~ 12 可调",
+        Desc = "1.5 ~ 50 可调（越大越容易打中头）",
         IsTooltip = true,
-        Value = { Min = 1.5, Max = 12, Default = Config.HEAD_RANGE },
+        Value = { Min = 1.5, Max = 50, Default = Config.HEAD_RANGE },
         Step = 0.5,
         Callback = function(v)
-            Config.HEAD_RANGE = math.clamp(tonumber(v) or 4, 1.5, 12)
+            Config.HEAD_RANGE = math.clamp(tonumber(v) or 4, 1.5, 50)
         end,
     })
     headRangeSection:Slider({
@@ -4122,73 +4847,164 @@ safeBuild("功能", function()
         end,
     })
 
-    local weaponSpeedSection = FeatureTab:Section({
-        Title = "武器速率",
-        Desc = "本地缩短射速间隔 / 蓄力时间 / 近战动画速度（是否被服务端接受以实测为准）",
-        Icon = "zap",
+    local homeSection = FeatureTab:Section({
+        Title = "自动回家",
+        Desc = "血量低于阈值时自动传送回己方出生点",
+        Icon = "home",
         Opened = true,
     })
-    weaponSpeedSection:Toggle({
-        Title = "武器射速加速",
-        Desc = "把本地射速间隔按倍数缩短（FireInterval / 倍数）；射速仍可能被服务端校验限制",
-        Icon = "zap",
-        Value = Config.WEAPON_SPEED_ON == true,
+    homeSection:Toggle({
+        Title = "低血自动回家",
+        Desc = "血量百分比低于下面的阈值时，立刻把角色传送回自己的出生点；一次生命只生效一次，复活后重新计数",
+        Icon = "home",
+        Value = Config.AUTO_HOME_ON == true,
         Callback = function(v)
-            Config.WEAPON_SPEED_ON = v == true
+            Config.AUTO_HOME_ON = v == true
         end,
     })
-    weaponSpeedSection:Slider({
-        Title = "射速倍数",
-        Desc = "1 ~ 4（实际间隔 = 原间隔 / 倍数）",
+    homeSection:Slider({
+        Title = "触发血量百分比",
+        Desc = "1 ~ 50，默认 12（血量低于 12% 就回家，每命仅一次）",
         IsTooltip = true,
-        Value = { Min = 1, Max = 4, Default = Config.WEAPON_FIRE_RATE_MULT },
-        Step = 0.1,
+        Value = { Min = 1, Max = 50, Default = Config.AUTO_HOME_PERCENT },
+        Step = 1,
         Callback = function(v)
-            Config.WEAPON_FIRE_RATE_MULT = math.clamp(tonumber(v) or 1.5, 1, 4)
+            Config.AUTO_HOME_PERCENT = math.clamp(math.floor((tonumber(v) or 12) + 0.5), 1, 50)
         end,
     })
-    weaponSpeedSection:Toggle({
-        Title = "蓄力加速",
-        Desc = "缩短蓄力类武器（Plasma / 狙击蓄力等）的蓄力间隔",
-        Icon = "timer",
-        Value = Config.CHARGE_SPEED_ON == true,
+    homeSection:Toggle({
+        Title = "护甲计入血量",
+        Desc = "开启：按「护甲+生命」的总量算百分比（本作伤害先打护甲，只算生命会一直显示满血而不触发）；关闭：只看生命值",
+        Icon = "shield",
+        Value = Config.AUTO_HOME_INCLUDE_ARMOUR ~= false,
         Callback = function(v)
-            Config.CHARGE_SPEED_ON = v == true
+            Config.AUTO_HOME_INCLUDE_ARMOUR = v == true
         end,
     })
-    weaponSpeedSection:Slider({
-        Title = "蓄力时间倍率",
-        Desc = "0.1 ~ 1，越小越快",
+
+    homeSection:Button({
+        Title = "设置长按回家按键",
+        Desc = "当前：" .. keyLabel(Config.HOME_KEY) .. "（点开后按下你要用的键）",
+        Icon = "gamepad",
+        Callback = function()
+            setPendingKey("HOME_KEY")
+        end,
+    })
+    homeSection:Slider({
+        Title = "回家长按时长（秒）",
+        Desc = "0.1 ~ 2.0，默认 0.3；按住回家键超过这个时长才触发回家",
         IsTooltip = true,
-        Value = { Min = 0.1, Max = 1, Default = Config.CHARGE_SPEED_MULT },
+        Value = { Min = 0.1, Max = 2, Default = Config.HOME_HOLD },
         Step = 0.05,
         Callback = function(v)
-            Config.CHARGE_SPEED_MULT = math.clamp(tonumber(v) or 0.5, 0.1, 1)
+            Config.HOME_HOLD = math.clamp(tonumber(v) or 0.3, 0.1, 2)
         end,
     })
-    weaponSpeedSection:Toggle({
-        Title = "近战攻速加速",
-        Desc = "加快本地近战攻击动画的播放速度，缩短前摇与后摇（服务端命中校验可能仍按原速）",
-        Icon = "swords",
-        Value = Config.MELEE_SPEED_ON == true,
+    homeSection:Button({
+        Title = "设置传送准心按键",
+        Desc = "当前：" .. keyLabel(Config.TP_KEY) .. "（轻按这个键传送到准心瞄准点）",
+        Icon = "crosshair",
+        Callback = function()
+            setPendingKey("TP_KEY")
+        end,
+    })
+    homeSection:Button({
+        Title = "立即测试：回家",
+        Desc = "不管血量，立刻传送回己方出生点（默认按住 RS 0.3 秒的效果）",
+        Icon = "home",
+        Callback = function()
+            teleportRuntime.lastAt = 0
+            local ok = manualHome()
+            notify(ok and "已传送回家" or "传送失败", tostring(teleportRuntime.lastError or (teleportRuntime.last and teleportRuntime.last.to) or ""), "home", 4)
+        end,
+    })
+    homeSection:Button({
+        Title = "立即测试：传送到准心",
+        Desc = "传送到相机准心射线命中的位置（默认轻按 RS 的效果）",
+        Icon = "crosshair",
+        Callback = function()
+            teleportRuntime.lastAt = 0
+            local ok = teleportToCrosshair()
+            notify(ok and "已传送到准心" or "传送失败", tostring(teleportRuntime.lastError or (teleportRuntime.last and teleportRuntime.last.detail) or ""), "crosshair", 4)
+        end,
+    })
+
+    local moveSection = FeatureTab:Section({
+        Title = "角色移动",
+        Desc = "加速 / 飞天 / 穿墙（本地移动组件层）",
+        Icon = "navigation",
+        Opened = true,
+    })
+    moveSection:Toggle({
+        Title = "角色加速",
+        Desc = "放大本地移动速度（走/冲刺一起加速），由游戏自身的移动组件生效",
+        Icon = "zap",
+        Value = Config.SPEED_ON == true,
         Callback = function(v)
-            Config.MELEE_SPEED_ON = v == true
+            Config.SPEED_ON = v == true
         end,
     })
-    weaponSpeedSection:Slider({
-        Title = "近战动画速度倍数",
-        Desc = "1 ~ 3",
+    moveSection:Slider({
+        Title = "加速倍数",
+        Desc = "1 ~ 6 倍，默认 2.5",
         IsTooltip = true,
-        Value = { Min = 1, Max = 3, Default = Config.MELEE_SPEED_MULT },
+        Value = { Min = 1, Max = 6, Default = Config.SPEED_MULT },
         Step = 0.1,
         Callback = function(v)
-            Config.MELEE_SPEED_MULT = math.clamp(tonumber(v) or 1.5, 1, 3)
+            Config.SPEED_MULT = math.clamp(tonumber(v) or 2.5, 1, 6)
+        end,
+    })
+    moveSection:Toggle({
+        Title = "飞天",
+        Desc = "接管位移：WASD / 左摇杆平移，升降与视角绑定（抬头上升、低头下降），空格/Ctrl 可额外升降；关闭后立刻恢复游戏自身移动",
+        Icon = "wind",
+        Value = Config.FLY_ON == true,
+        Callback = function(v)
+            Config.FLY_ON = v == true
+            if Config.FLY_ON ~= true then if moveRuntime.lib and moveRuntime.lib.stop then moveRuntime.lib.stop() end end
+        end,
+    })
+    moveSection:Slider({
+        Title = "飞行速度",
+        Desc = "10 ~ 300 studs/s，默认 60",
+        IsTooltip = true,
+        Value = { Min = 10, Max = 300, Default = Config.FLY_SPEED },
+        Step = 5,
+        Callback = function(v)
+            Config.FLY_SPEED = math.clamp(math.floor((tonumber(v) or 60) + 0.5), 10, 300)
+        end,
+    })
+    moveSection:Toggle({
+        Title = "角色穿墙",
+        Desc = "行走时忽略墙体阻挡（仍然踩地面、可正常上楼），关闭后立刻恢复碰撞",
+        Icon = "wall",
+        Value = Config.NOCLIP_ON == true,
+        Callback = function(v)
+            Config.NOCLIP_ON = v == true
+        end,
+    })
+    moveSection:Button({
+        Title = "移动组件状态",
+        Desc = "查看本地移动组件 hook 是否装上（调试用）",
+        Icon = "refresh-cw",
+        Callback = function()
+            local ok = moveRuntime.lib and moveRuntime.lib.install and moveRuntime.lib.install()
+            notify(
+                ok and "移动 hook 已就绪" or "移动 hook 未装上",
+                "hook=" .. tostring(moveRuntime.hookCount) .. " err=" .. tostring(moveRuntime.lastError)
+                    .. " speedCalls=" .. tostring(moveRuntime.speedCalls) .. " noclipSkips=" .. tostring(moveRuntime.noclipSkips),
+                "navigation",
+                4
+            )
         end,
     })
 
     section:Paragraph({
         Title = "说明",
-        Desc = "无限子弹已移除：服务端权威校验弹药，本地绕过会导致射击被拒绝（无伤害）。",
+        Desc = "无限子弹已移除：服务端权威校验弹药，本地绕过会导致射击被拒绝（无伤害）。"
+            .. "子弹穿墙依赖游戏自身的命中查询：开启后本地子弹射线只认敌人角色（地形/建筑/队友一律忽略），"
+            .. "但伤害是否结算仍由服务端判定，穿墙打中的目标可能被服务端拒绝。"
+            .. "长按回家 / 轻按传送准心 的按键与长按时长可自定义，设置保存在配置文件里。",
     })
 end)
 
@@ -4427,9 +5243,97 @@ if getgenv then
         getActiveTarget = function() return activeTarget end,
         requestNextTarget = function() nextTargetRequested = true end,
         getFeatureDebug = getFeatureDebug,
+        getHomeInfo = function()
+            local entity = getLocalEntity()
+            local health = entity and tonumber(getProp(entity, "Health"))
+            local maxHealth = entity and tonumber(getProp(entity, "MaxHealth") or 1000)
+            local armour = entity and tonumber(getProp(entity, "Armour")) or 0
+            local maxArmour = entity and tonumber(getProp(entity, "MAX_ARMOUR")) or 0
+            local includeArmour = Config.AUTO_HOME_INCLUDE_ARMOUR ~= false and maxArmour > 0
+            local pct = nil
+            if health and maxHealth and maxHealth > 0 then
+                if includeArmour then
+                    pct = ((health + armour) / (maxHealth + maxArmour)) * 100
+                else
+                    pct = (health / maxHealth) * 100
+                end
+            end
+            return {
+                on = Config.AUTO_HOME_ON == true,
+                percent = Config.AUTO_HOME_PERCENT,
+                includeArmour = includeArmour,
+                health = health,
+                armour = armour,
+                maxHealth = maxHealth,
+                maxArmour = maxArmour,
+                healthPercent = pct,
+                spawn = homeRuntime.spawn and homeRuntime.spawn.Name or nil,
+                count = homeRuntime.count,
+                usedThisLife = homeRuntime.usedThisLife == true,
+                life = homeRuntime.life or 0,
+                lifeSpawnPos = homeRuntime.lifeSpawnPos and tostring(homeRuntime.lifeSpawnPos) or nil,
+                lastPercent = homeRuntime.lastPercent,
+                minPercent = homeRuntime.minPercent,
+                checks = homeRuntime.checks,
+                reason = homeRuntime.lastReason,
+                lastTeleportAt = homeRuntime.lastTeleportAt,
+                error = homeRuntime.lastError,
+            }
+        end,
+        findHomeSpawn = findHomeSpawn,
+        setPendingKey = setPendingKey,
+        manualHome = function()
+            teleportRuntime.lastAt = 0
+            return manualHome()
+        end,
+        teleportToCrosshair = function()
+            teleportRuntime.lastAt = 0
+            return teleportToCrosshair()
+        end,
+        getTeleportInfo = function()
+            return {
+                homeKey = Config.HOME_KEY,
+                tpKey = Config.TP_KEY,
+                hold = Config.HOME_HOLD,
+                bound = teleportRuntime.bound == true,
+                homeCount = teleportRuntime.homeCount,
+                tpCount = teleportRuntime.tpCount,
+                last = teleportRuntime.last,
+                error = teleportRuntime.lastError,
+            }
+        end,
+        forceAutoHome = function()
+            local entity = getLocalEntity()
+            if not entity then return "noEntity" end
+            local anchor = homeAnchorPosition()
+            if not anchor then
+                local spawn = findHomeSpawn()
+                if not spawn then return "noSpawn" end
+                homeRuntime.spawn = spawn
+                homeRuntime.at = os.clock()
+                anchor = homeAnchorPosition()
+            end
+            if not anchor then return "noSpawn" end
+            local root = entity.RootPart
+            if not root then return "noRoot" end
+            root.CFrame = CFrame.new(anchor + Vector3.new(0, 3, 0))
+            root.AssemblyLinearVelocity = Vector3.zero
+            homeRuntime.count = homeRuntime.count + 1
+            homeRuntime.lastTeleportAt = os.clock()
+            homeRuntime.usedThisLife = true
+            return { spawn = homeRuntime.spawn and homeRuntime.spawn.Name or "lifeSpawn", pos = tostring(anchor) }
+        end,
     }
 end
 
+pcall(bindTeleportKeys)
+if moveRuntime.lib and moveRuntime.lib.bind then pcall(moveRuntime.lib.bind) end
+
 task.delay(0.8, function()
-    notify("Legiones 辅助已加载", "RightShift 打开/关闭窗口；透视和自瞄可在窗口内调整。", "wind", 5)
+    notify(
+        "Legiones 辅助已加载",
+        "RightShift 打开/关闭窗口；长按 " .. keyLabel(Config.HOME_KEY) .. " 回家，轻按 " .. keyLabel(Config.TP_KEY) .. " 传送到准心。",
+        "wind",
+        5
+    )
 end)
